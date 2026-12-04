@@ -549,8 +549,9 @@ def noaa_latest():
 
         try:
 
+            # f264ではなくf000で最新サイクルを判定
             r = S.head(
-                noaa_url(init, MAX_STEP, 30),
+                noaa_url(init, 0, 30),
                 timeout=30
             )
 
