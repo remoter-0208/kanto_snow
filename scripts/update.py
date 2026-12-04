@@ -969,10 +969,29 @@ def main():
 
             log(f"[{key}] Latest init: {init:%Y-%m-%d %H UTC}")
 
-            if init.strftime(FMT) == old_init:
+            old_model = state["models"].get(key, {})
 
+            old_init = old_model.get("init")
+            old_members = old_model.get("members")
+            
+            expected_members = (
+                len(NOAA_MEMBERS)
+                if key == "aigefs"
+                else len(ECMWF_MEMBERS) + 1
+            )
+            
+            log(f"[{key}] Latest init: {init:%Y-%m-%d %H UTC}")
+            log(f"[{key}] Existing members: {old_members}")
+            log(f"[{key}] Expected members: {expected_members}")
+            
+            if (
+                init.strftime(FMT) == old_init
+                and old_members == expected_members
+            ):
                 log(f"[{key}] Already up to date. Skip.")
                 continue
+            
+            log(f"[{key}] Update required. Downloading...")
 
             ens, master = run(init)
 
