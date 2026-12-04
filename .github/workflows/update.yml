@@ -20,8 +20,8 @@ jobs:
 
     env:
       PYTHONUNBUFFERED: "1"
-      N_NOAA_MEMBERS: "10"
-      N_ECMWF_MEMBERS: "10"
+      N_NOAA_MEMBERS: "30"
+      N_ECMWF_MEMBERS: "25"
       N_WORKERS: "4"
       CACHE_DIR: ".cache/grib"
 
