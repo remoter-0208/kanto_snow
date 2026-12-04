@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="ja"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>AI 関東降雪チェッカー</title>
+<style>
+:root{--bg:#f6f8fb;--fg:#16202c;--card:#fff;--line:#d5dde6;--mut:#5b6b7b;--acc:#1d6fb8;--red:#d33}
+@media(prefers-color-scheme:dark){:root{--bg:#101820;--fg:#e6edf3;--card:#18232e;--line:#2c3b4a;--mut:#9fb0c0;--acc:#5aaaf0;--red:#ff6b6b}}
+body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.6 system-ui,"Hiragino Sans","Noto Sans JP",sans-serif}
+header{display:flex;justify-content:space-between;align-items:flex-start;gap:12px;flex-wrap:wrap;padding:14px 20px;border-bottom:1px solid var(--line)}
+h1{font-size:20px;margin:0}.init{font-size:12px;color:var(--mut);text-align:right}.init b{color:var(--fg)}
+main{max-width:1200px;margin:0 auto;padding:16px 20px}
+.tabs button{border:1px solid var(--line);background:var(--card);color:var(--fg);padding:6px 16px;border-radius:6px;cursor:pointer;margin-right:6px}
+.tabs button.on{background:var(--acc);border-color:var(--acc);color:#fff}
+.fig{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:12px;margin:14px 0;overflow-x:auto}
+table{border-collapse:collapse;width:100%;min-width:760px}th,td{border:1px solid var(--line);padding:3px 6px;text-align:center;font-size:12px}
+td small{display:block;color:var(--mut)}.note{font-size:11px;color:var(--mut)}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(420px,1fr));gap:12px}.grid .fig{margin:0}
+svg{width:100%;height:auto;display:block;color:var(--fg)}svg text{fill:currentColor;font-size:11px}
+footer{text-align:center;color:var(--mut);font-size:12px;padding:20px}
+</style></head><body>
+<header><h1>AI 関東降雪チェッカー</h1><div class="init" id="init">読み込み中…</div></header>
+<main><div class="tabs" id="tabs"></div><div id="view"></div></main>
+<footer>図の無断転載を禁止する ／ データ: NOAA (AIGFS/AIGEFS), ECMWF (AIFS) ／ AI予測モデルによる参考情報です</footer>
+<script>
+const NOTICE="図の無断転載を禁止する";
+const $=s=>document.querySelector(s), esc=s=>String(s).replace(/[&<>]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;"}[c]));
+const jst=iso=>new Date(new Date(iso).getTime()+9*36e5).toISOString().slice(0,16).replace("T"," ")+" JST";
+const utc=iso=>iso.slice(0,16).replace("T"," ")+" UTC";
+const md=d=>+d.slice(5,7)+"/"+ +d.slice(8,10);
+const q=(a,p)=>{a=a.filter(x=>x!=null).sort((x,y)=>x-y);if(!a.length)return null;const i=(a.length-1)*p,l=Math.floor(i);return a[l]+(a[Math.min(l+1,a.length-1)]-a[l])*(i-l)};
+let DATA,cur;
+fetch("data/latest.json?"+Date.now()).then(r=>r.json()).then(d=>{DATA=d;const ks=Object.keys(d.models);
+  if(!ks.length){$("#init").textContent="データ未生成(Actionsを実行してください)";return}
+  $("#init").innerHTML=ks.map(k=>`${esc(d.models[k].label)} 初期時刻 <b>${jst(d.models[k].init)}</b> (${utc(d.models[k].init)})`).join("<br>")+`<br>ページ更新 ${jst(d.generated)}`;
+  $("#tabs").innerHTML=ks.map(k=>`<button data-k="${k}">${esc(d.models[k].label)}</button>`).join("");
+  $("#tabs").onclick=e=>e.target.dataset.k&&show(e.target.dataset.k);show(ks[0])});
+function show(k){cur=k;document.querySelectorAll("#tabs button").forEach(b=>b.classList.toggle("on",b.dataset.k===k));
+  const m=DATA.models[k],P=0.5;
+  const head="<tr><th></th>"+m.dates.map(d=>`<th>${md(d)}</th>`).join("")+"</tr>";
+  const rows=DATA.cities.map(c=>"<tr><th>"+c+"</th>"+m.dates.map((d,i)=>{
+    const a=m.ens[c].swe[i],p=a.filter(x=>x!=null&&x>=P).length/a.length,mv=m.master&&m.master[c].swe[i];
+    return `<td style="background:rgba(29,111,184,${(p*.75).toFixed(2)});${p>.5?'color:#fff':''}">${Math.round(p*100)}%<small${p>.5?' style="color:#fff"':''}>${mv==null?"–":mv.toFixed(1)+" mm"}</small></td>`}).join("")+"</tr>").join("");
+  let h=`<div class="fig"><b>降雪確率(上段) と Master演算の雪水量(下段)</b>
+  <table>${head}${rows}</table>
+  <p class="note">日=JST暦日。降雪確率=日雪水量≥${P}mmのメンバー割合(${m.members}メンバー)。Master=${k=="aigefs"?"AIGFS(決定論)":"AIFS-single"}。${k=="aigefs"?"NOAAは雪水量を出力しないため、6時間平均2m気温≤2℃の降水を雪水量とみなしています。":"雪水量はAIFS出力のsf(降雪水当量)です。"}</p>
+  <p class="note" style="text-align:center">${NOTICE}</p></div><div class="grid">`;
+  h+=DATA.cities.map(c=>`<div class="fig">${box(m,c)}</div>`).join("")+"</div>";
+  $("#view").innerHTML=h}
+function box(m,c){
+  const W=560,H=360,L=46,R=12,n=m.dates.length,pw=(W-L-R)/n,E=m.ens[c],M=m.master&&m.master[c];
+  const panel=(y0,h,key,title,zero)=>{
+    let all=E[key].flat().concat(M?M[key]:[]).filter(x=>x!=null),lo=zero?0:Math.floor(Math.min(...all,0)-1),hi=Math.max(...all,zero?1:1)+ (zero?0:1);
+    hi=zero?Math.ceil(hi*1.1*10)/10:Math.ceil(hi);const Y=v=>y0+h-(v-lo)/(hi-lo)*h;let s=`<text x="${L}" y="${y0-6}" font-weight="600">${title}</text>`;
+    for(let i=0;i<=4;i++){const v=lo+(hi-lo)*i/4;s+=`<line x1="${L}" x2="${W-R}" y1="${Y(v)}" y2="${Y(v)}" stroke="currentColor" opacity=".12"/><text x="${L-5}" y="${Y(v)+4}" text-anchor="end">${v.toFixed(zero?1:0)}</text>`}
+    if(!zero&&lo<0)s+=`<line x1="${L}" x2="${W-R}" y1="${Y(0)}" y2="${Y(0)}" stroke="currentColor" opacity=".5" stroke-dasharray="4 3"/>`;
+    E[key].forEach((a,i)=>{const cx=L+pw*(i+.5),v=a.filter(x=>x!=null);if(!v.length)return;
+      const mn=Math.min(...v),mx=Math.max(...v),q1=q(v,.25),md_=q(v,.5),q3=q(v,.75),bw=Math.min(18,pw*.6);
+      s+=`<line x1="${cx}" x2="${cx}" y1="${Y(mn)}" y2="${Y(mx)}" stroke="var(--acc)"/><rect x="${cx-bw/2}" y="${Y(q3)}" width="${bw}" height="${Math.max(1,Y(q1)-Y(q3))}" fill="var(--acc)" fill-opacity=".35" stroke="var(--acc)"/><line x1="${cx-bw/2}" x2="${cx+bw/2}" y1="${Y(md_)}" y2="${Y(md_)}" stroke="var(--acc)" stroke-width="2"/>`;
+      if(M&&M[key][i]!=null)s+=`<circle cx="${cx}" cy="${Y(M[key][i])}" r="3.5" fill="var(--red)"/>`});
+    return s};
+  let s=`<svg viewBox="0 0 ${W} ${H}"><text x="${L}" y="16" font-size="14" font-weight="700" style="font-size:14px">${c} — ${esc(m.label)}</text>`;
+  s+=panel(40,125,"tmin","予想最低気温 (℃)",false)+panel(205,95,"swe","予想雪水量 (mm/日)",true);
+  s+=m.dates.map((d,i)=>`<text x="${L+pw*(i+.5)}" y="316" text-anchor="middle">${md(d)}</text>`).join("");
+  s+=`<text x="${L}" y="334" style="font-size:10px">箱=四分位, ひげ=最小〜最大, 太線=中央値${M?", ●=Master":""} / 初期時刻 ${utc(m.init)}</text><text x="${W/2}" y="352" text-anchor="middle">${NOTICE}</text></svg>`;
+  return s}
+</script></body></html>
