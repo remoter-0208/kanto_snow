@@ -1,15 +1,13 @@
-
 #!/usr/bin/env python3
 """AI関東降雪チェッカー
 NOAA(AIGFS/AIGEFS: NOMADS)・ECMWF(AIFS-single/AIFS-ENS)
-GRIB検証 + 壊れたキャッシュ自動修復 + Rangeフォールバック
+GRIB検証 + 壊れたキャッシュ自動修復 + NOMADSレート制限対策
 """
 
 import datetime as dt
 import hashlib
 import json
 import os
-import re
 import tempfile
 import time
 import threading
@@ -28,26 +26,22 @@ from urllib3.util.retry import Retry
 # 設定
 # ============================================================
 
+SCHEMA_VERSION = 2
+
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
-OUT = os.path.join(
-    BASE_DIR, "..", "docs", "data", "latest.json"
-)
+OUT = os.path.join(BASE_DIR, "..", "docs", "data", "latest.json")
 
 CACHE_DIR = os.getenv(
     "CACHE_DIR",
     os.path.join(BASE_DIR, "..", ".cache", "grib")
 )
 
-# NOAA: 30メンバー
-N_NOAA_MEMBERS = int(
-    os.getenv("N_NOAA_MEMBERS", "30")
-)
+# 新規DLがあったときに作るフラグ(ワークフローのキャッシュ保存判定用)
+DIRTY_FLAG = os.path.join(os.path.dirname(os.path.abspath(CACHE_DIR)), "dirty")
 
-# ECMWF: Control込みの総メンバー数
-N_ECMWF_MEMBERS = int(
-    os.getenv("N_ECMWF_MEMBERS", "25")
-)
+N_NOAA_MEMBERS = int(os.getenv("N_NOAA_MEMBERS", "30"))
+N_ECMWF_MEMBERS = int(os.getenv("N_ECMWF_MEMBERS", "25"))
 
 if not 1 <= N_NOAA_MEMBERS <= 30:
     raise ValueError("N_NOAA_MEMBERS must be 1-30")
@@ -55,61 +49,40 @@ if not 1 <= N_NOAA_MEMBERS <= 30:
 if not 1 <= N_ECMWF_MEMBERS <= 51:
     raise ValueError("N_ECMWF_MEMBERS must be 1-51")
 
-# AIGEFS mem001-mem030
-NOAA_MEMBERS = list(
-    range(1, N_NOAA_MEMBERS + 1)
-)
+NOAA_MEMBERS = list(range(1, N_NOAA_MEMBERS + 1))
 
-# AIFS-ENS:
-# Control 1 + Perturbed (N_ECMWF_MEMBERS - 1)
+# AIFS-ENS: Control 1 + Perturbed (N_ECMWF_MEMBERS - 1)
 N_ECMWF_PERTURBED = N_ECMWF_MEMBERS - 1
 
 ECMWF_MEMBERS = (
-    np.linspace(
-        1, 50,
-        N_ECMWF_PERTURBED,
-        dtype=int
-    ).tolist()
+    np.linspace(1, 50, N_ECMWF_PERTURBED, dtype=int).tolist()
     if N_ECMWF_PERTURBED > 0
     else []
 )
 
 SNOW_T_C = 2.0
-
 NDAYS = 10
-
-DAY_STEP = int(
-    os.getenv("DAY_STEP", "1")
-)
-
+DAY_STEP = int(os.getenv("DAY_STEP", "1"))
 MAX_STEP = 264
+STEPS = list(range(0, MAX_STEP + 1, 6))
 
-STEPS = list(
-    range(0, MAX_STEP + 1, 6)
-)
-
-JST = dt.timezone(
-    dt.timedelta(hours=9)
-)
-
+JST = dt.timezone(dt.timedelta(hours=9))
 UTC = dt.timezone.utc
-
 FMT = "%Y-%m-%dT%H:%M:%SZ"
 
-NOMADS = (
-    "https://nomads.ncep.noaa.gov/pub/data/nccf/com"
-)
+NOMADS = "https://nomads.ncep.noaa.gov/pub/data/nccf/com"
 
-N_WORKERS = int(
-    os.getenv("N_WORKERS", "4")
-)
+N_WORKERS = int(os.getenv("N_WORKERS", "4"))
+
+# NOMADSは約120req/分を超えると302でHTMLへ飛ばす → 0.6秒間隔(約100req/分)
+NOAA_MIN_INTERVAL = float(os.getenv("NOAA_MIN_INTERVAL", "0.6"))
+
+# この秒数を超えたらNOAA取得を打ち切る(キャッシュ保存のため)
+NOAA_DEADLINE_SEC = float(os.getenv("NOAA_DEADLINE_SEC", "2500"))
 
 CACHE_TTL_HOURS = 48
 
-os.makedirs(
-    CACHE_DIR,
-    exist_ok=True
-)
+os.makedirs(CACHE_DIR, exist_ok=True)
 
 
 # ============================================================
@@ -149,33 +122,20 @@ STATS_LOCK = threading.Lock()
 
 
 def log(message):
-
     elapsed = time.monotonic() - START_TIME
-
-    print(
-        f"[{elapsed:7.1f}s] {message}",
-        flush=True
-    )
+    print(f"[{elapsed:7.1f}s] {message}", flush=True)
 
 
 def show_stats():
-
     with STATS_LOCK:
-
         hit = STATS["hit"]
         miss = STATS["miss"]
         invalid = STATS["invalid"]
-
         downloaded = STATS["download_bytes"]
         cached = STATS["cached_bytes"]
 
     total = hit + miss
-
-    rate = (
-        100 * hit / total
-        if total
-        else 0
-    )
+    rate = 100 * hit / total if total else 0
 
     log("========== CACHE SUMMARY ==========")
     log(f"Cache hit : {hit}/{total} ({rate:.1f}%)")
@@ -196,12 +156,8 @@ retry = Retry(
     connect=4,
     read=2,
     backoff_factor=1.5,
-    status_forcelist=[
-        429, 500, 502, 503, 504
-    ],
-    allowed_methods=[
-        "GET", "HEAD"
-    ]
+    status_forcelist=[500, 502, 504],
+    allowed_methods=["GET", "HEAD"]
 )
 
 adapter = HTTPAdapter(
@@ -210,14 +166,65 @@ adapter = HTTPAdapter(
     pool_maxsize=32
 )
 
-S.mount(
-    "https://",
-    adapter
-)
+S.mount("https://", adapter)
 
-S.headers.update({
-    "User-Agent": "KantoSnowChecker/1.0"
-})
+S.headers.update({"User-Agent": "KantoSnowChecker/1.0"})
+
+
+# ============================================================
+# NOMADS共通リクエスト (全スレッド共通のレートリミッタ)
+# ============================================================
+
+_rl_lock = threading.Lock()
+_rl_next = 0.0
+
+
+def nomads_request(method, url, **kw):
+    """
+    - 全スレッドで NOAA_MIN_INTERVAL 秒間隔に制限
+    - 302/429/503/403 は「制限中」と判断し、全スレッドを止めて待つ
+    - 正常なファイルはリダイレクトされないので allow_redirects=False
+    """
+
+    global _rl_next
+
+    for attempt in range(6):
+
+        with _rl_lock:
+            now = time.monotonic()
+            wait = max(0.0, _rl_next - now)
+            _rl_next = max(now, _rl_next) + NOAA_MIN_INTERVAL
+
+        if wait:
+            time.sleep(wait)
+
+        r = S.request(
+            method,
+            url,
+            allow_redirects=False,
+            **kw
+        )
+
+        if r.status_code in (200, 206, 404):
+            return r
+
+        if r.status_code in (301, 302, 303, 307, 308, 403, 429, 503):
+
+            pause = min(90, 10 * 2 ** attempt)
+
+            log(
+                f"[NOAA] throttled HTTP {r.status_code}, "
+                f"pause {pause}s ({url.split('/')[-1]})"
+            )
+
+            with _rl_lock:
+                _rl_next = max(_rl_next, time.monotonic() + pause)
+
+            continue
+
+        return r
+
+    raise RuntimeError(f"NOMADS throttled too long: {url}")
 
 
 # ============================================================
@@ -225,17 +232,7 @@ S.headers.update({
 # ============================================================
 
 def grib_messages(data):
-    """
-    GRIB1 / GRIB2のメッセージを分割する。
-
-    GRIB2:
-        全体長はbyte 8-15
-
-    GRIB1:
-        全体長はbyte 4-6
-
-    不正なヘッダー・長さ・終端を検出する。
-    """
+    """GRIB1 / GRIB2のメッセージを分割し、構造を検証する。"""
 
     pos = 0
     total = len(data)
@@ -245,17 +242,13 @@ def grib_messages(data):
         remaining = total - pos
 
         if remaining < 8:
-
             raise ValueError(
-                f"GRIB header truncated: "
-                f"pos={pos}, remaining={remaining}"
+                f"GRIB header truncated: pos={pos}, remaining={remaining}"
             )
 
         if data[pos:pos + 4] != b"GRIB":
-
             raise ValueError(
-                f"Invalid GRIB magic: "
-                f"pos={pos}, "
+                f"Invalid GRIB magic: pos={pos}, "
                 f"header={data[pos:pos + 16].hex()}"
             )
 
@@ -264,51 +257,30 @@ def grib_messages(data):
         if edition == 2:
 
             if remaining < 16:
-                raise ValueError(
-                    "GRIB2 header truncated"
-                )
+                raise ValueError("GRIB2 header truncated")
 
-            n = int.from_bytes(
-                data[pos + 8:pos + 16],
-                "big"
-            )
-
+            n = int.from_bytes(data[pos + 8:pos + 16], "big")
             minimum = 20
 
         elif edition == 1:
 
-            n = int.from_bytes(
-                data[pos + 4:pos + 7],
-                "big"
-            )
-
+            n = int.from_bytes(data[pos + 4:pos + 7], "big")
             minimum = 12
 
         else:
-
-            raise ValueError(
-                f"Unsupported GRIB edition: {edition}"
-            )
+            raise ValueError(f"Unsupported GRIB edition: {edition}")
 
         if n < minimum or pos + n > total:
-
             raise ValueError(
                 "Invalid GRIB message length: "
-                f"pos={pos}, "
-                f"edition={edition}, "
-                f"message_length={n}, "
-                f"data_length={total}, "
-                f"remaining={remaining}, "
-                f"header={data[pos:pos + 16].hex()}"
+                f"pos={pos}, edition={edition}, message_length={n}, "
+                f"data_length={total}, remaining={remaining}"
             )
 
         msg = data[pos:pos + n]
 
         if msg[-4:] != b"7777":
-
-            raise ValueError(
-                f"Invalid GRIB trailer at pos={pos}"
-            )
+            raise ValueError(f"Invalid GRIB trailer at pos={pos}")
 
         yield msg
 
@@ -316,9 +288,7 @@ def grib_messages(data):
 
 
 def validate_grib(data):
-    """
-    全メッセージをecCodesで検証する。
-    """
+    """全メッセージをecCodesで検証する。"""
 
     count = 0
 
@@ -328,17 +298,13 @@ def validate_grib(data):
 
         try:
             pass
-
         finally:
             eccodes.codes_release(gid)
 
         count += 1
 
     if count == 0:
-
-        raise ValueError(
-            "No GRIB messages found"
-        )
+        raise ValueError("No GRIB messages found")
 
     return count
 
@@ -349,34 +315,30 @@ def validate_grib(data):
 
 def cache_path(key):
 
-    digest = hashlib.sha256(
-        key.encode("utf-8")
-    ).hexdigest()
+    digest = hashlib.sha256(key.encode("utf-8")).hexdigest()
 
-    return os.path.join(
-        CACHE_DIR,
-        digest + ".grib"
-    )
+    return os.path.join(CACHE_DIR, digest + ".grib")
+
+
+def mark_dirty():
+
+    try:
+        with open(DIRTY_FLAG, "w") as f:
+            f.write("1")
+    except OSError:
+        pass
 
 
 def cached_get(key, producer):
     """
     キャッシュがあれば検証して再利用。
-
-    壊れたキャッシュは削除して再取得する。
+    壊れたキャッシュは削除して再取得。
     新しいデータも保存前にGRIB検証する。
     """
 
     path = cache_path(key)
 
-    # --------------------------------------------------------
-    # キャッシュ読み込み
-    # --------------------------------------------------------
-
-    if (
-        os.path.isfile(path)
-        and os.path.getsize(path) > 0
-    ):
+    if os.path.isfile(path) and os.path.getsize(path) > 0:
 
         try:
 
@@ -388,7 +350,6 @@ def cached_get(key, producer):
             os.utime(path, None)
 
             with STATS_LOCK:
-
                 STATS["hit"] += 1
                 STATS["cached_bytes"] += len(data)
 
@@ -398,8 +359,7 @@ def cached_get(key, producer):
 
             log(
                 f"[CACHE] Invalid cache: "
-                f"{os.path.basename(path)} "
-                f"{e!r}"
+                f"{os.path.basename(path)} {e!r}"
             )
 
             with STATS_LOCK:
@@ -410,25 +370,14 @@ def cached_get(key, producer):
             except OSError:
                 pass
 
-    # --------------------------------------------------------
-    # 新規取得
-    # --------------------------------------------------------
-
     data = producer()
 
     if not data:
+        raise RuntimeError(f"Empty GRIB: {key}")
 
-        raise RuntimeError(
-            f"Empty GRIB: {key}"
-        )
-
-    # 保存前に必ず検証
     validate_grib(data)
 
-    fd, tmp = tempfile.mkstemp(
-        dir=CACHE_DIR,
-        suffix=".tmp"
-    )
+    fd, tmp = tempfile.mkstemp(dir=CACHE_DIR, suffix=".tmp")
 
     try:
 
@@ -442,8 +391,9 @@ def cached_get(key, producer):
         if os.path.exists(tmp):
             os.remove(tmp)
 
-    with STATS_LOCK:
+    mark_dirty()
 
+    with STATS_LOCK:
         STATS["miss"] += 1
         STATS["download_bytes"] += len(data)
 
@@ -453,34 +403,26 @@ def cached_get(key, producer):
 def prune_cache():
 
     now = time.time()
-
     limit = CACHE_TTL_HOURS * 3600
-
     removed = 0
 
     for name in os.listdir(CACHE_DIR):
 
-        path = os.path.join(
-            CACHE_DIR,
-            name
-        )
+        path = os.path.join(CACHE_DIR, name)
 
         try:
 
-            if (
-                now - os.path.getmtime(path)
-                > limit
-            ):
-
+            if now - os.path.getmtime(path) > limit:
                 os.remove(path)
                 removed += 1
 
         except OSError:
             pass
 
-    log(
-        f"Cache cleanup: {removed} old files removed"
-    )
+    if removed:
+        mark_dirty()
+
+    log(f"Cache cleanup: {removed} old files removed")
 
 
 # ============================================================
@@ -510,15 +452,10 @@ def _weights(gid):
                 npoints=4
             )
 
-            d = 1 / np.maximum(
-                [x.distance for x in nearest],
-                1e-3
-            )
+            d = 1 / np.maximum([x.distance for x in nearest], 1e-3)
 
             ws.append((
-                np.array([
-                    x.index for x in nearest
-                ]),
+                np.array([x.index for x in nearest]),
                 d / d.sum()
             ))
 
@@ -529,13 +466,12 @@ def _weights(gid):
 
 def decode(data):
     """
-    GRIB bytes ->
-    [(member, var, start, end, 地点配列)]
+    GRIB bytes -> [(member, var, start, end, 地点配列)]
 
     var:
       t  = 2m気温[K]
       p  = 降水量[mm]
-      sf = 積雪水量[mm]
+      sf = 降雪水当量[mm]
     """
 
     out = []
@@ -546,27 +482,17 @@ def decode(data):
 
         try:
 
-            sn = eccodes.codes_get(
-                gid, "shortName"
-            )
+            sn = eccodes.codes_get(gid, "shortName")
 
             if sn == "unknown" or sn.isdigit():
 
-                category = eccodes.codes_get(
-                    gid, "parameterCategory"
-                )
-
-                number = eccodes.codes_get(
-                    gid, "parameterNumber"
-                )
+                category = eccodes.codes_get(gid, "parameterCategory")
+                number = eccodes.codes_get(gid, "parameterNumber")
 
                 sn = {
                     (0, 0): "2t",
                     (1, 8): "tp"
-                }.get(
-                    (category, number),
-                    sn
-                )
+                }.get((category, number), sn)
 
             var = {
                 "2t": "t",
@@ -578,45 +504,27 @@ def decode(data):
                 continue
 
             try:
-
-                mem = eccodes.codes_get(
-                    gid, "number"
-                )
-
+                mem = eccodes.codes_get(gid, "number")
             except Exception:
-
                 mem = 0
 
             values = eccodes.codes_get_values(gid)
 
             arr = np.array([
-                (
-                    values[index] * weights
-                ).sum()
-
+                (values[index] * weights).sum()
                 for index, weights in _weights(gid)
             ])
 
-            units = eccodes.codes_get(
-                gid, "units"
-            )
+            units = eccodes.codes_get(gid, "units")
 
-            if (
-                var in ("p", "sf")
-                and units == "m"
-            ):
-
+            if var in ("p", "sf") and units == "m":
                 arr *= 1000
 
             out.append((
                 mem,
                 var,
-                eccodes.codes_get(
-                    gid, "startStep"
-                ),
-                eccodes.codes_get(
-                    gid, "endStep"
-                ),
+                eccodes.codes_get(gid, "startStep"),
+                eccodes.codes_get(gid, "endStep"),
                 arr
             ))
 
@@ -637,45 +545,29 @@ def by_day(init, T, SW):
 
     for e, s in SW.items():
 
-        date = (
-            init + dt.timedelta(hours=e)
-        ).astimezone(JST).date()
+        date = (init + dt.timedelta(hours=e)).astimezone(JST).date()
 
-        d.setdefault(
-            date,
-            {"s": {}, "t": {}}
-        )["s"][e] = s
+        d.setdefault(date, {"s": {}, "t": {}})["s"][e] = s
 
     for e, t in T.items():
 
         if e <= 0:
             continue
 
-        date = (
-            init + dt.timedelta(hours=e)
-        ).astimezone(JST).date()
+        date = (init + dt.timedelta(hours=e)).astimezone(JST).date()
 
-        d.setdefault(
-            date,
-            {"s": {}, "t": {}}
-        )["t"][e] = t
+        d.setdefault(date, {"s": {}, "t": {}})["t"][e] = t
 
     return {
 
         k: (
             sum(v["s"].values()),
-            np.min(
-                list(v["t"].values()),
-                axis=0
-            ) - 273.15
+            np.min(list(v["t"].values()), axis=0) - 273.15
         )
 
         for k, v in sorted(d.items())
 
-        if (
-            len(v["s"]) == 4
-            and len(v["t"]) == 4
-        )
+        if len(v["s"]) == 4 and len(v["t"]) == 4
     }
 
 
@@ -688,18 +580,15 @@ def noaa_daily(init, bufs):
         for _, var, a, e, arr in decode(b):
 
             if var == "t":
-
                 T[e] = arr
 
             elif var == "p" and e - a == 6:
-
                 P[e] = (a, arr)
 
     SW = {
 
         e: np.where(
-            0.5 * (T[a] + T[e]) - 273.15
-            <= SNOW_T_C,
+            0.5 * (T[a] + T[e]) - 273.15 <= SNOW_T_C,
             p,
             0.0
         )
@@ -719,19 +608,13 @@ def ecmwf_daily(init, msgs):
     for _, var, _, e, arr in msgs:
 
         if var == "t":
-
             T[e] = arr
-
         else:
-
             C[e] = arr
 
     SW = {
 
-        e: np.maximum(
-            C[e] - C[e - 6],
-            0
-        )
+        e: np.maximum(C[e] - C[e - 6], 0)
 
         for e in C
 
@@ -753,117 +636,32 @@ def noaa_url(init, f, mem=None):
     if mem is None:
 
         return (
-            f"{NOMADS}/aigfs/prod/"
-            f"aigfs.{ymd}/{hh}/"
-            f"model/atmos/grib2/"
-            f"aigfs.t{hh}z.sfc.f{f:03d}.grib2"
+            f"{NOMADS}/aigfs/prod/aigfs.{ymd}/{hh}/"
+            f"model/atmos/grib2/aigfs.t{hh}z.sfc.f{f:03d}.grib2"
         )
 
     return (
-        f"{NOMADS}/aigefs/prod/"
-        f"aigefs.{ymd}/{hh}/"
-        f"mem{mem:03d}/"
-        f"model/atmos/grib2/"
-        f"aigefs.t{hh}z.sfc.f{f:03d}.grib2"
+        f"{NOMADS}/aigefs/prod/aigefs.{ymd}/{hh}/mem{mem:03d}/"
+        f"model/atmos/grib2/aigefs.t{hh}z.sfc.f{f:03d}.grib2"
     )
 
 
 def noaa_get(url):
     """
-    .idxからTMP/APCPのみRange取得。
-
-    以下の場合はGRIB全体を取得する。
-
-    - Rangeが206以外を返す
-    - Content-Rangeが不正
-    - 取得サイズが不一致
-    - GRIB構造が不正
-    - idxから対象データを抽出できない
+    .idxからTMP(2m)/APCP(surface)のみRange取得。
+    隣接するレコードは1回のRangeにまとめる。
+    失敗時はフル取得せず例外にする(制限中のフル取得は逆効果のため)。
     """
-
-    def response_info(r):
-
-        history = [
-            {
-                "status": h.status_code,
-                "location": h.headers.get("Location"),
-                "url": h.url,
-            }
-            for h in r.history
-        ]
-
-        return (
-            f"status={r.status_code}, "
-            f"url={r.url}, "
-            f"content_type={r.headers.get('Content-Type')}, "
-            f"size={len(r.content)}, "
-            f"redirects={history}"
-        )
-
-    def full_download():
-
-        log(
-            f"[NOAA] Full download fallback: "
-            f"{url.split('/')[-1]}"
-        )
-
-        r = S.get(
-            url,
-            timeout=(30, 240),
-            allow_redirects=True
-        )
-
-        log(f"[NOAA] Full response: {response_info(r)}")
-
-        # raise_for_status()は3xxを例外にしないため、200を明示確認
-        if r.status_code != 200:
-
-            raise RuntimeError(
-                f"Full download HTTP {r.status_code}: "
-                f"{response_info(r)}"
-            )
-
-        if not r.content.startswith(b"GRIB"):
-
-            raise RuntimeError(
-                "Full download is not GRIB: "
-                f"{response_info(r)}, "
-                f"header={r.content[:120]!r}"
-            )
-
-        validate_grib(r.content)
-
-        return r.content
 
     def download():
 
-        r = S.get(
-            url + ".idx",
-            timeout=(20, 60),
-            allow_redirects=True
-        )
+        if time.monotonic() - START_TIME > NOAA_DEADLINE_SEC:
+            raise RuntimeError("NOAA soft deadline reached")
+
+        r = nomads_request("GET", url + ".idx", timeout=(20, 60))
 
         if r.status_code != 200:
-
-            log(
-                f"[NOAA] IDX unavailable: "
-                f"{response_info(r)}"
-            )
-            return full_download()
-
-        idx_head = r.content[:256].lstrip().lower()
-
-        if (
-            idx_head.startswith(b"<!doctype html")
-            or idx_head.startswith(b"<html")
-            or b"<html" in idx_head
-        ):
-
-            log(
-                f"[NOAA] IDX returned HTML: "
-                f"{response_info(r)}"
-            )
-            return full_download()
+            raise RuntimeError(f"idx HTTP {r.status_code}: {url}")
 
         lines = [
             line.split(":")
@@ -871,214 +669,123 @@ def noaa_get(url):
             if line.strip()
         ]
 
+        ranges = []
+
+        for i, line in enumerate(lines):
+
+            if len(line) < 5:
+                continue
+
+            selected = (
+                (line[3] == "TMP" and line[4] == "2 m above ground")
+                or (line[3] == "APCP" and line[4] == "surface")
+            )
+
+            if not selected:
+                continue
+
+            start = int(line[1])
+
+            end = (
+                int(lines[i + 1][1]) - 1
+                if i + 1 < len(lines)
+                else None
+            )
+
+            if (
+                ranges
+                and ranges[-1][1] is not None
+                and ranges[-1][1] + 1 == start
+            ):
+                ranges[-1][1] = end
+            else:
+                ranges.append([start, end])
+
+        if not ranges:
+            raise RuntimeError(f"No TMP/APCP in idx: {url}")
+
         chunks = []
 
-        try:
+        for start, end in ranges:
 
-            for i, line in enumerate(lines):
+            rv = (
+                f"bytes={start}-{end}"
+                if end is not None
+                else f"bytes={start}-"
+            )
 
-                if len(line) < 5:
-                    continue
+            g = nomads_request(
+                "GET",
+                url,
+                headers={
+                    "Range": rv,
+                    "Accept-Encoding": "identity",
+                },
+                timeout=(30, 180)
+            )
 
-                selected = (
-                    (
-                        line[3] == "TMP"
-                        and line[4] == "2 m above ground"
-                    )
-                    or
-                    (
-                        line[3] == "APCP"
-                        and line[4] == "surface"
-                    )
-                )
-
-                if not selected:
-                    continue
-
-                start = int(line[1])
-
-                # 次のidxレコードの直前まで
-                end = (
-                    int(lines[i + 1][1]) - 1
-                    if i + 1 < len(lines)
-                    else None
-                )
-
-                range_value = (
-                    f"bytes={start}-{end}"
-                    if end is not None
-                    else f"bytes={start}-"
-                )
-
-                g = S.get(
-                    url,
-                    headers={
-                        "Range": range_value,
-                        "Accept-Encoding": "identity",
-                    },
-                    timeout=(30, 180),
-                    allow_redirects=True
-                )
-
-                # Rangeには206が必須。リダイレクト先情報も残す。
-                if g.status_code != 206:
-
-                    raise RuntimeError(
-                        f"Range HTTP {g.status_code}: "
-                        f"{response_info(g)}"
-                    )
-
-                # Content-Rangeを検証
-                cr = g.headers.get(
-                    "Content-Range",
-                    ""
-                )
-
-                match = re.match(
-                    r"bytes (\d+)-(\d+)/(\d+|\*)",
-                    cr
-                )
-
-                if not match:
-
-                    raise RuntimeError(
-                        f"Invalid Content-Range: {cr}"
-                    )
-
-                actual_start = int(match.group(1))
-                actual_end = int(match.group(2))
-
-                if actual_start != start:
-
-                    raise RuntimeError(
-                        f"Range start mismatch: "
-                        f"{actual_start} != {start}"
-                    )
-
-                if (
-                    end is not None
-                    and actual_end != end
-                ):
-
-                    raise RuntimeError(
-                        f"Range end mismatch: "
-                        f"{actual_end} != {end}"
-                    )
-
-                expected = (
-                    end - start + 1
-                    if end is not None
-                    else None
-                )
-
-                if (
-                    expected is not None
-                    and len(g.content) != expected
-                ):
-
-                    raise RuntimeError(
-                        f"Range size mismatch: "
-                        f"{len(g.content)} != {expected}"
-                    )
-
-                if not g.content.startswith(b"GRIB"):
-
-                    raise RuntimeError(
-                        "Range response is not GRIB"
-                    )
-
-                # 各チャンクを個別に検証
-                validate_grib(g.content)
-
-                chunks.append(g.content)
-
-            if not chunks:
-
+            if g.status_code != 206:
                 raise RuntimeError(
-                    "No TMP/APCP messages found in idx"
+                    f"Range HTTP {g.status_code}: {url}"
                 )
 
-            data = b"".join(chunks)
+            if not g.content.startswith(b"GRIB"):
+                raise RuntimeError(f"Range response is not GRIB: {url}")
 
-            # 結合後も検証
-            validate_grib(data)
+            if end is not None and len(g.content) != end - start + 1:
+                raise RuntimeError(
+                    f"Range size mismatch: {len(g.content)} "
+                    f"!= {end - start + 1}: {url}"
+                )
 
-            return data
+            chunks.append(g.content)
 
-        except Exception as e:
+        data = b"".join(chunks)
 
-            log(
-                f"[NOAA] Range failed: {e!r}"
-            )
+        validate_grib(data)
 
-            log(
-                "[NOAA] Switching to full GRIB download"
-            )
+        return data
 
-            return full_download()
-
-    return cached_get(
-        "NOAA:" + url,
-        download
-    )
+    return cached_get("NOAA:" + url, download)
 
 
 def noaa_latest():
     """
-    使用する全メンバーのf264が揃っている
-    最新サイクルを返す。
+    最初と最後のメンバーのf264が揃っている最新サイクルを返す。
+    (全メンバーをHEADするとレート制限を無駄に消費するため)
     """
 
-    now = dt.datetime.now(UTC).replace(
-        minute=0,
-        second=0,
-        microsecond=0
-    )
+    now = dt.datetime.now(UTC).replace(minute=0, second=0, microsecond=0)
 
-    base = now.replace(
-        hour=now.hour // 6 * 6
-    )
+    base = now.replace(hour=now.hour // 6 * 6)
+
+    check_members = sorted({NOAA_MEMBERS[0], NOAA_MEMBERS[-1]})
 
     for k in range(8):
 
-        init = base - dt.timedelta(
-            hours=6 * k
-        )
-
-        urls = [
-            noaa_url(
-                init,
-                MAX_STEP,
-                m
-            )
-            for m in NOAA_MEMBERS
-        ]
+        init = base - dt.timedelta(hours=6 * k)
 
         codes = []
 
-        for u in urls:
+        for m in check_members:
 
             try:
 
                 codes.append(
-                    S.head(
-                        u,
-                        timeout=(15, 30),
-                        allow_redirects=True
+                    nomads_request(
+                        "HEAD",
+                        noaa_url(init, MAX_STEP, m),
+                        timeout=(15, 30)
                     ).status_code
                 )
 
-            except requests.RequestException:
+            except (requests.RequestException, RuntimeError):
 
                 codes.append(-1)
 
-        log(
-            f"[NOAA] check "
-            f"{init:%Y-%m-%d %H UTC}: {codes}"
-        )
+        log(f"[NOAA] check {init:%Y-%m-%d %H UTC}: {codes}")
 
         if all(c == 200 for c in codes):
-
             return init
 
     return None
@@ -1088,91 +795,64 @@ def fetch_noaa_many(urls, label):
 
     results = [None] * len(urls)
 
-    with ThreadPoolExecutor(
-        max_workers=N_WORKERS
-    ) as ex:
+    with ThreadPoolExecutor(max_workers=N_WORKERS) as ex:
 
         futures = {
-            ex.submit(
-                noaa_get,
-                url
-            ): i
-
+            ex.submit(noaa_get, url): i
             for i, url in enumerate(urls)
         }
 
         done = 0
         total_bytes = 0
 
-        for future in as_completed(futures):
+        try:
 
-            i = futures[future]
+            for future in as_completed(futures):
 
-            data = future.result()
+                i = futures[future]
 
-            results[i] = data
+                data = future.result()
 
-            done += 1
+                results[i] = data
 
-            total_bytes += len(data)
+                done += 1
+                total_bytes += len(data)
 
-            if (
-                done % 5 == 0
-                or done == len(urls)
-            ):
+                if done % 15 == 0 or done == len(urls):
 
-                log(
-                    f"[{label}] "
-                    f"{done}/{len(urls)} "
-                    f"({done / len(urls) * 100:.1f}%) "
-                    f"{total_bytes / 1024**2:.1f} MB"
-                )
+                    log(
+                        f"[{label}] {done}/{len(urls)} "
+                        f"({done / len(urls) * 100:.1f}%) "
+                        f"{total_bytes / 1024**2:.1f} MB"
+                    )
+
+        except Exception:
+
+            for f in futures:
+                f.cancel()
+
+            raise
 
     return results
 
 
 def run_noaa(init):
 
-    log(
-        f"[NOAA] Start: "
-        f"{init:%Y-%m-%d %H UTC}"
-    )
+    log(f"[NOAA] Start: {init:%Y-%m-%d %H UTC}")
 
     ens = []
 
-    # --------------------------------------------------------
-    # AIGEFS
-    # --------------------------------------------------------
-
-    for j, m in enumerate(
-        NOAA_MEMBERS,
-        1
-    ):
+    for j, m in enumerate(NOAA_MEMBERS, 1):
 
         t0 = time.monotonic()
 
-        log(
-            f"[NOAA] Member "
-            f"{j}/{len(NOAA_MEMBERS)} "
-            f"mem{m:03d}"
-        )
+        log(f"[NOAA] Member {j}/{len(NOAA_MEMBERS)} mem{m:03d}")
 
-        urls = [
-            noaa_url(init, f, m)
-            for f in STEPS
-        ]
+        urls = [noaa_url(init, f, m) for f in STEPS]
 
-        bufs = fetch_noaa_many(
-            urls,
-            f"NOAA mem{m:03d}"
-        )
+        bufs = fetch_noaa_many(urls, f"NOAA mem{m:03d}")
 
-        daily = noaa_daily(
-            init,
-            bufs
-        )
-
-        ens.append(daily)
+        ens.append(noaa_daily(init, bufs))
 
         log(
             f"[NOAA] mem{m:03d} completed "
@@ -1180,15 +860,9 @@ def run_noaa(init):
         )
 
     if len(ens) != N_NOAA_MEMBERS:
-
         raise RuntimeError(
-            f"AIGEFS member count mismatch: "
-            f"{len(ens)} != {N_NOAA_MEMBERS}"
+            f"AIGEFS member count mismatch: {len(ens)} != {N_NOAA_MEMBERS}"
         )
-
-    # --------------------------------------------------------
-    # AIGFS deterministic
-    # --------------------------------------------------------
 
     master = None
 
@@ -1196,31 +870,17 @@ def run_noaa(init):
 
         log("[NOAA] AIGFS master start")
 
-        urls = [
-            noaa_url(init, f)
-            for f in STEPS
-        ]
+        urls = [noaa_url(init, f) for f in STEPS]
 
-        bufs = fetch_noaa_many(
-            urls,
-            "NOAA master"
-        )
+        bufs = fetch_noaa_many(urls, "NOAA master")
 
-        master = noaa_daily(
-            init,
-            bufs
-        )
+        master = noaa_daily(init, bufs)
 
     except Exception as e:
 
-        log(
-            f"[NOAA] AIGFS master skipped: {e!r}"
-        )
+        log(f"[NOAA] AIGFS master skipped: {e!r}")
 
-    log(
-        f"[NOAA] Completed: "
-        f"{len(ens)} members"
-    )
+    log(f"[NOAA] Completed: {len(ens)} members")
 
     return ens, master
 
@@ -1233,12 +893,7 @@ def ecmwf_client():
 
     from ecmwf.opendata import Client
 
-    return Client(
-        source=os.getenv(
-            "ECMWF_SOURCE",
-            "ecmwf"
-        )
-    )
+    return Client(source=os.getenv("ECMWF_SOURCE", "ecmwf"))
 
 
 def ecmwf_latest():
@@ -1251,9 +906,7 @@ def ecmwf_latest():
         param="2t"
     )
 
-    return t.replace(
-        tzinfo=UTC
-    )
+    return t.replace(tzinfo=UTC)
 
 
 def run_ecmwf(init):
@@ -1277,10 +930,7 @@ def run_ecmwf(init):
 
             with tempfile.TemporaryDirectory() as d:
 
-                p = os.path.join(
-                    d,
-                    "x.grib2"
-                )
+                p = os.path.join(d, "x.grib2")
 
                 cl.retrieve(
                     date=init.strftime("%Y%m%d"),
@@ -1292,19 +942,14 @@ def run_ecmwf(init):
                 )
 
                 with open(p, "rb") as f:
-
                     return f.read()
 
         t0 = time.monotonic()
 
-        data = cached_get(
-            "ECMWF:" + key,
-            download
-        )
+        data = cached_get("ECMWF:" + key, download)
 
         log(
-            f"[ECMWF] {label}: "
-            f"{len(data) / 1024**2:.1f} MB "
+            f"[ECMWF] {label}: {len(data) / 1024**2:.1f} MB "
             f"({time.monotonic() - t0:.1f}s)"
         )
 
@@ -1315,101 +960,59 @@ def run_ecmwf(init):
         g = {}
 
         for m in msgs:
+            g.setdefault(m[0], []).append(m)
 
-            g.setdefault(
-                m[0],
-                []
-            ).append(m)
+        return [ecmwf_daily(init, v) for _, v in sorted(g.items())]
 
-        return [
-            ecmwf_daily(init, v)
-
-            for _, v in sorted(g.items())
-        ]
-
-    log(
-        f"[ECMWF] Start: "
-        f"{init:%Y-%m-%d %H UTC}"
-    )
+    log(f"[ECMWF] Start: {init:%Y-%m-%d %H UTC}")
 
     ens = []
 
-    # --------------------------------------------------------
-    # Control
-    # --------------------------------------------------------
-
     log("[ECMWF] Control forecast")
 
-    control_msgs = fetch(
-        "control",
-        model="aifs-ens",
-        stream="enfo",
-        type="cf"
+    control = group(
+        fetch(
+            "control",
+            model="aifs-ens",
+            stream="enfo",
+            type="cf"
+        )
     )
 
-    control = group(control_msgs)
-
     if len(control) != 1:
-
         raise RuntimeError(
             f"Expected 1 control member, got {len(control)}"
         )
 
     ens.extend(control)
 
-    # --------------------------------------------------------
-    # Perturbed
-    # --------------------------------------------------------
+    for i in range(0, len(ECMWF_MEMBERS), 5):
 
-    for i in range(
-        0,
-        len(ECMWF_MEMBERS),
-        5
-    ):
-
-        nums = ECMWF_MEMBERS[
-            i:i + 5
-        ]
+        nums = ECMWF_MEMBERS[i:i + 5]
 
         log(
-            f"[ECMWF] Perturbed "
-            f"{i + 1}-{i + len(nums)}"
-            f"/{len(ECMWF_MEMBERS)} "
-            f"{nums}"
+            f"[ECMWF] Perturbed {i + 1}-{i + len(nums)}"
+            f"/{len(ECMWF_MEMBERS)} {nums}"
         )
 
-        msgs = fetch(
-            f"perturbed {nums}",
-            model="aifs-ens",
-            stream="enfo",
-            type="pf",
-            number=nums
+        members = group(
+            fetch(
+                f"perturbed {nums}",
+                model="aifs-ens",
+                stream="enfo",
+                type="pf",
+                number=nums
+            )
         )
-
-        members = group(msgs)
 
         ens.extend(members)
 
-        log(
-            f"[ECMWF] Perturbed batch "
-            f"completed: {len(members)} members"
-        )
-
-    log(
-        f"[ECMWF] AIFS-ENS: "
-        f"{len(ens)} members"
-    )
+    log(f"[ECMWF] AIFS-ENS: {len(ens)} members")
 
     if len(ens) != N_ECMWF_MEMBERS:
-
         raise RuntimeError(
-            f"AIFS-ENS member count mismatch: "
-            f"{len(ens)} != {N_ECMWF_MEMBERS}"
+            f"AIFS-ENS member count mismatch: {len(ens)} != {N_ECMWF_MEMBERS}"
         )
-
-    # --------------------------------------------------------
-    # AIFS-single
-    # --------------------------------------------------------
 
     master = None
 
@@ -1427,18 +1030,13 @@ def run_ecmwf(init):
         )
 
         if not single:
-
-            raise RuntimeError(
-                "AIFS-single returned no members"
-            )
+            raise RuntimeError("AIFS-single returned no members")
 
         master = single[0]
 
     except Exception as e:
 
-        log(
-            f"[ECMWF] AIFS-single skipped: {e!r}"
-        )
+        log(f"[ECMWF] AIFS-single skipped: {e!r}")
 
     log("[ECMWF] Completed")
 
@@ -1452,32 +1050,19 @@ def run_ecmwf(init):
 def pack(model_id, label, init, ens, master):
 
     if not ens:
-
-        raise ValueError(
-            "No ensemble members"
-        )
+        raise ValueError("No ensemble members")
 
     dates = sorted(
-        set.intersection(
-            *[
-                set(m)
-                for m in ens
-            ]
-        )
+        set.intersection(*[set(m) for m in ens])
     )[::DAY_STEP][:NDAYS]
 
     if not dates:
-
-        raise ValueError(
-            "No common forecast dates among ensemble members"
-        )
+        raise ValueError("No common forecast dates among ensemble members")
 
     def r(a, n):
 
         return [
-            None if not np.isfinite(x)
-            else round(float(x), n)
-
+            None if not np.isfinite(x) else round(float(x), n)
             for x in a
         ]
 
@@ -1486,31 +1071,14 @@ def pack(model_id, label, init, ens, master):
         c: {
 
             "tmin": [
-
-                r(
-                    [
-                        m[d][1][i]
-                        for m in ens
-                    ],
-                    1
-                )
-
+                r([m[d][1][i] for m in ens], 1)
                 for d in dates
             ],
 
             "swe": [
-
-                r(
-                    [
-                        m[d][0][i]
-                        for m in ens
-                    ],
-                    2
-                )
-
+                r([m[d][0][i] for m in ens], 2)
                 for d in dates
             ]
-
         }
 
         for i, c in enumerate(NAMES)
@@ -1521,52 +1089,36 @@ def pack(model_id, label, init, ens, master):
     if master:
 
         def g(d, k, i):
+            return master[d][k][i] if d in master else np.nan
 
-            return (
-                master[d][k][i]
-                if d in master
-                else np.nan
-            )
-
+        # master は日ごとに1値(日ごとに1要素のリスト)
         ms = {
 
             c: {
 
-                "tmin": [
+                "tmin": [g(d, 1, i) for d in dates],
 
-                    r(
-                        [
-                            g(d, 1, i)
-                            for d in dates
-                        ],
-                        1
-                    )
-
-                    for d in dates
-                ],
-
-                "swe": [
-
-                    r(
-                        [
-                            g(d, 0, i)
-                            for d in dates
-                        ],
-                        2
-                    )
-
-                    for d in dates
-                ]
-
+                "swe": [g(d, 0, i) for d in dates]
             }
 
             for i, c in enumerate(NAMES)
         }
 
-    dates_json = [
-        d.isoformat()
-        for d in dates
-    ]
+        ms = {
+            c: {
+                "tmin": [
+                    None if not np.isfinite(x) else round(float(x), 1)
+                    for x in v["tmin"]
+                ],
+                "swe": [
+                    None if not np.isfinite(x) else round(float(x), 2)
+                    for x in v["swe"]
+                ],
+            }
+            for c, v in ms.items()
+        }
+
+    dates_json = [d.isoformat() for d in dates]
 
     def fingerprint(payload):
 
@@ -1580,16 +1132,10 @@ def pack(model_id, label, init, ens, master):
             ).encode("utf-8")
         ).hexdigest()[:16]
 
-    ens_hash = fingerprint({
-        "dates": dates_json,
-        "ens": ensd,
-    })
+    ens_hash = fingerprint({"dates": dates_json, "ens": ensd})
 
     master_hash = (
-        fingerprint({
-            "dates": dates_json,
-            "master": ms,
-        })
+        fingerprint({"dates": dates_json, "master": ms})
         if ms is not None
         else None
     )
@@ -1601,42 +1147,25 @@ def pack(model_id, label, init, ens, master):
     })
 
     model_names = {
-        "aigefs": {
-            "ensemble": "AIGEFS",
-            "deterministic": "AIGFS",
-        },
-        "aifs": {
-            "ensemble": "AIFS-ENS",
-            "deterministic": "AIFS-single",
-        },
+        "aigefs": {"ensemble": "AIGEFS", "deterministic": "AIGFS"},
+        "aifs": {"ensemble": "AIFS-ENS", "deterministic": "AIFS-single"},
     }
 
     names = model_names.get(model_id, {})
 
     return {
-
+        "schema": SCHEMA_VERSION,
         "model_id": model_id,
-
         "label": label,
-
         "ensemble_label": names.get("ensemble", label),
-
         "master_label": names.get("deterministic", "Deterministic"),
-
         "data_hash": data_hash,
-
         "ens_hash": ens_hash,
-
         "master_hash": master_hash,
-
         "init": init.strftime(FMT),
-
         "dates": dates_json,
-
         "members": len(ens),
-
         "master": ms,
-
         "ens": ensd
     }
 
@@ -1649,93 +1178,35 @@ def main():
 
     log("========== UPDATE START ==========")
 
-    log(
-        f"NOAA members: "
-        f"{NOAA_MEMBERS} "
-        f"(total={N_NOAA_MEMBERS})"
-    )
-
-    log(
-        f"ECMWF total members: "
-        f"{N_ECMWF_MEMBERS}"
-    )
-
-    log(
-        f"ECMWF Control: 1"
-    )
-
-    log(
-        f"ECMWF Perturbed: "
-        f"{ECMWF_MEMBERS}"
-    )
-
-    log(
-        f"Forecast: 0-{MAX_STEP}h / 6h"
-    )
-
-    log(
-        f"NOAA download workers: {N_WORKERS}"
-    )
-
-    log(
-        f"Cities: {len(CITIES)}"
-    )
+    log(f"NOAA members: {NOAA_MEMBERS} (total={N_NOAA_MEMBERS})")
+    log(f"ECMWF total members: {N_ECMWF_MEMBERS}")
+    log(f"ECMWF Perturbed: {ECMWF_MEMBERS}")
+    log(f"Forecast: 0-{MAX_STEP}h / 6h")
+    log(f"NOAA workers: {N_WORKERS}, interval: {NOAA_MIN_INTERVAL}s, "
+        f"deadline: {NOAA_DEADLINE_SEC}s")
+    log(f"Cities: {len(CITIES)}")
 
     prune_cache()
 
-    # --------------------------------------------------------
-    # JSON読み込み
-    # --------------------------------------------------------
-
     if os.path.exists(OUT):
 
-        with open(
-            OUT,
-            encoding="utf-8"
-        ) as f:
-
+        with open(OUT, encoding="utf-8") as f:
             state = json.load(f)
 
     else:
 
-        state = {
-            "models": {}
-        }
+        state = {"models": {}}
 
-    state.setdefault(
-        "models",
-        {}
-    )
+    state.setdefault("models", {})
 
     changed = False
 
-    # --------------------------------------------------------
-    # 更新対象
-    # --------------------------------------------------------
-
+    # AIFSはキャッシュ済みなら速いので先に実行し、
+    # 時間のかかるAIGEFSを後ろにする(タイムアウトで道連れにしない)
     jobs = [
-
-        (
-            "aigefs",
-            "AIGEFS (ENS)",
-            noaa_latest,
-            run_noaa,
-            N_NOAA_MEMBERS
-        ),
-
-        (
-            "aifs",
-            "AIFS-ENS",
-            ecmwf_latest,
-            run_ecmwf,
-            N_ECMWF_MEMBERS
-        )
-
+        ("aifs", "AIFS-ENS", ecmwf_latest, run_ecmwf, N_ECMWF_MEMBERS),
+        ("aigefs", "AIGEFS (ENS)", noaa_latest, run_noaa, N_NOAA_MEMBERS),
     ]
-
-    # --------------------------------------------------------
-    # 各モデル処理
-    # --------------------------------------------------------
 
     for key, label, latest, run, expected_members in jobs:
 
@@ -1743,92 +1214,45 @@ def main():
 
         try:
 
-            log(
-                f"========== {label} =========="
-            )
+            log(f"========== {label} ==========")
 
             init = latest()
 
             if not init:
-
-                log(
-                    f"[{key}] No available forecast"
-                )
-
+                log(f"[{key}] No available forecast")
                 continue
 
-            old_model = (
-                state["models"].get(key, {})
-            )
-
-            old_init = old_model.get("init")
-
-            old_members = old_model.get("members")
+            old_model = state["models"].get(key, {})
 
             init_str = init.strftime(FMT)
 
-            log(
-                f"[{key}] Latest init: "
-                f"{init:%Y-%m-%d %H UTC}"
-            )
-
-            log(
-                f"[{key}] Existing members: "
-                f"{old_members}"
-            )
-
-            log(
-                f"[{key}] Expected members: "
-                f"{expected_members}"
-            )
-
-            # ------------------------------------------------
-            # 更新判定
-            # ------------------------------------------------
+            log(f"[{key}] Latest init: {init:%Y-%m-%d %H UTC}")
+            log(f"[{key}] Existing members: {old_model.get('members')}")
+            log(f"[{key}] Expected members: {expected_members}")
 
             if (
-                init_str == old_init
-                and old_members == expected_members
+                init_str == old_model.get("init")
+                and old_model.get("members") == expected_members
                 and old_model.get("model_id") == key
+                and old_model.get("schema") == SCHEMA_VERSION
                 and bool(old_model.get("data_hash"))
             ):
 
-                log(
-                    f"[{key}] Already up to date. Skip."
-                )
-
+                log(f"[{key}] Already up to date. Skip.")
                 continue
 
-            log(
-                f"[{key}] Update required. Downloading..."
-            )
-
-            # ------------------------------------------------
-            # 取得
-            # ------------------------------------------------
+            log(f"[{key}] Update required. Downloading...")
 
             ens, master = run(init)
 
             if len(ens) != expected_members:
-
                 raise RuntimeError(
                     f"Unexpected member count: "
                     f"{len(ens)} != {expected_members}"
                 )
 
-            # ------------------------------------------------
-            # JSON生成
-            # ------------------------------------------------
+            new_model = pack(key, label, init, ens, master)
 
-            new_model = pack(
-                key,
-                label,
-                init,
-                ens,
-                master
-            )
-
-            # モデル間のデータ取り違えを検出するための診断
             for other_key, other_model in state["models"].items():
 
                 if other_key == key:
@@ -1836,78 +1260,52 @@ def main():
 
                 if (
                     new_model.get("ens_hash")
-                    and other_model.get("ens_hash")
-                    == new_model.get("ens_hash")
+                    and other_model.get("ens_hash") == new_model["ens_hash"]
                 ):
-
                     log(
-                        f"[WARNING] {key} and {other_key} "
-                        "have identical ensemble payloads "
-                        f"(ens_hash={new_model['ens_hash']}). "
-                        "Check data source and frontend model selection."
+                        f"[WARNING] {key} and {other_key} have identical "
+                        f"ensemble payloads (ens_hash={new_model['ens_hash']})"
                     )
 
-                if (
-                    new_model.get("master_hash")
-                    and other_model.get("master_hash")
-                    == new_model.get("master_hash")
-                ):
-
-                    log(
-                        f"[WARNING] {key} and {other_key} "
-                        "have identical deterministic payloads "
-                        f"(master_hash={new_model['master_hash']}). "
-                        "Check data source and frontend model selection."
-                    )
-
-            log(
-                f"[{key}] data_hash={new_model['data_hash']}"
-            )
+            log(f"[{key}] data_hash={new_model['data_hash']}")
 
             state["models"][key] = new_model
 
             changed = True
 
-            log(
-                f"[{key}] SUCCESS "
-                f"({time.monotonic() - t0:.1f}s)"
-            )
+            # 1モデル成功ごとに書き出せるよう、フラグだけ立てて続行
+            log(f"[{key}] SUCCESS ({time.monotonic() - t0:.1f}s)")
 
         except Exception as e:
 
-            log(
-                f"[{key}] FAILED: {e!r}"
-            )
-
-    # --------------------------------------------------------
-    # JSON保存
-    # --------------------------------------------------------
+            log(f"[{key}] FAILED: {e!r}")
 
     if changed:
 
-        state["generated"] = (
-            dt.datetime.now(UTC).strftime(FMT)
-        )
+        state["generated"] = dt.datetime.now(UTC).strftime(FMT)
 
         state["cities"] = NAMES
 
-        os.makedirs(
-            os.path.dirname(OUT),
-            exist_ok=True
-        )
+        # モデル順を固定 (AIGEFS, AIFS-ENS の順でタブ表示)
+        order = ["aigefs", "aifs"]
 
-        fd, tmp = tempfile.mkstemp(
-            dir=os.path.dirname(OUT),
-            suffix=".tmp"
-        )
+        state["models"] = {
+            k: state["models"][k]
+            for k in order
+            if k in state["models"]
+        } | {
+            k: v
+            for k, v in state["models"].items()
+            if k not in order
+        }
+
+        os.makedirs(os.path.dirname(OUT), exist_ok=True)
+
+        fd, tmp = tempfile.mkstemp(dir=os.path.dirname(OUT), suffix=".tmp")
 
         try:
 
-            with os.fdopen(
-                fd,
-                "w",
-                encoding="utf-8"
-            ) as f:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
 
                 json.dump(
                     state,
@@ -1917,40 +1315,24 @@ def main():
                     allow_nan=False
                 )
 
-            os.replace(
-                tmp,
-                OUT
-            )
+            os.replace(tmp, OUT)
 
         finally:
 
             if os.path.exists(tmp):
                 os.remove(tmp)
 
-        log(
-            f"JSON updated: {OUT}"
-        )
+        log(f"JSON updated: {OUT}")
 
     else:
 
-        log(
-            "No model updated. JSON unchanged."
-        )
-
-    # --------------------------------------------------------
-    # 統計
-    # --------------------------------------------------------
+        log("No model updated. JSON unchanged.")
 
     show_stats()
 
-    log(
-        f"TOTAL TIME: "
-        f"{time.monotonic() - START_TIME:.1f}s"
-    )
+    log(f"TOTAL TIME: {time.monotonic() - START_TIME:.1f}s")
 
-    log(
-        "========== UPDATE END =========="
-    )
+    log("========== UPDATE END ==========")
 
 
 if __name__ == "__main__":
