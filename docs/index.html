@@ -16,6 +16,7 @@ table{border-collapse:collapse;width:100%;min-width:760px}th,td{border:1px solid
 td small{display:block;color:var(--mut)}.note{font-size:11px;color:var(--mut)}
 .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(420px,1fr));gap:12px}.grid .fig{margin:0}
 svg{width:100%;height:auto;display:block;color:var(--fg)}svg text{fill:currentColor;font-size:11px}
+svg text.mv{fill:var(--red);font-size:9px;font-weight:600}
 footer{text-align:center;color:var(--mut);font-size:12px;padding:20px}
 </style></head><body>
 <header><h1>AI 関東降雪チェッカー</h1><div class="init" id="init">読み込み中…</div></header>
@@ -35,32 +36,42 @@ fetch("data/latest.json?"+Date.now()).then(r=>r.json()).then(d=>{DATA=d;const ks
   $("#tabs").innerHTML=ks.map(k=>`<button data-k="${k}">${esc(d.models[k].label)}</button>`).join("");
   $("#tabs").onclick=e=>e.target.dataset.k&&show(e.target.dataset.k);show(ks[0])});
 function show(k){cur=k;document.querySelectorAll("#tabs button").forEach(b=>b.classList.toggle("on",b.dataset.k===k));
-  const m=DATA.models[k],P=0.5;
+  const m=DATA.models[k],P=0.5,id=m.model_id||k,isNoaa=id==="aigefs";
   const head="<tr><th></th>"+m.dates.map(d=>`<th>${md(d)}</th>`).join("")+"</tr>";
   const rows=DATA.cities.map(c=>"<tr><th>"+c+"</th>"+m.dates.map((d,i)=>{
     const a=m.ens[c].swe[i],p=a.filter(x=>x!=null&&x>=P).length/a.length,mv=m.master&&m.master[c].swe[i];
     return `<td style="background:rgba(29,111,184,${(p*.75).toFixed(2)});${p>.5?'color:#fff':''}">${Math.round(p*100)}%<small${p>.5?' style="color:#fff"':''}>${mv==null?"–":mv.toFixed(1)+" mm"}</small></td>`}).join("")+"</tr>").join("");
   let h=`<div class="fig"><b>降雪確率(上段) と Master演算の雪水量(下段)</b>
   <table>${head}${rows}</table>
-  <p class="note">日=JST暦日。降雪確率=日雪水量≥${P}mmのメンバー割合(${m.members}メンバー)。Master=${k=="aigefs"?"AIGFS(決定論)":"AIFS-single"}。${k=="aigefs"?"NOAAは雪水量を出力しないため、6時間平均2m気温≤2℃の降水を雪水量とみなしています。":"雪水量はAIFS出力のsf(降雪水当量)です。"}</p>
+  <p class="note">日=JST暦日。降雪確率=日雪水量≥${P}mmのメンバー割合(${m.members}メンバー)。Master=${isNoaa?"AIGFS(決定論)":"AIFS-single"}。${isNoaa?"NOAAは雪水量を出力しないため、6時間平均2m気温≤2℃の降水を雪水量とみなしています。":"雪水量はAIFS出力のsf(降雪水当量)です。"}</p>
   <p class="note" style="text-align:center">${NOTICE}</p></div><div class="grid">`;
   h+=DATA.cities.map(c=>`<div class="fig">${box(m,c)}</div>`).join("")+"</div>";
   $("#view").innerHTML=h}
 function box(m,c){
   const W=560,H=360,L=46,R=12,n=m.dates.length,pw=(W-L-R)/n,E=m.ens[c],M=m.master&&m.master[c];
-  const panel=(y0,h,key,title,zero)=>{
-    let all=E[key].flat().concat(M?M[key]:[]).filter(x=>x!=null),lo=zero?0:Math.floor(Math.min(...all,0)-1),hi=Math.max(...all,zero?1:1)+ (zero?0:1);
-    hi=zero?Math.ceil(hi*1.1*10)/10:Math.ceil(hi);const Y=v=>y0+h-(v-lo)/(hi-lo)*h;let s=`<text x="${L}" y="${y0-6}" font-weight="600">${title}</text>`;
-    for(let i=0;i<=4;i++){const v=lo+(hi-lo)*i/4;s+=`<line x1="${L}" x2="${W-R}" y1="${Y(v)}" y2="${Y(v)}" stroke="currentColor" opacity=".12"/><text x="${L-5}" y="${Y(v)+4}" text-anchor="end">${v.toFixed(zero?1:0)}</text>`}
-    if(!zero&&lo<0)s+=`<line x1="${L}" x2="${W-R}" y1="${Y(0)}" y2="${Y(0)}" stroke="currentColor" opacity=".5" stroke-dasharray="4 3"/>`;
+  // 軸固定: 気温 -10〜15℃ (5℃刻み) / 雪水量 0〜20mm (5mm刻み)
+  const panel=(y0,h,key,title,lo,hi,step,dec)=>{
+    const cl=v=>Math.max(lo,Math.min(hi,v));
+    const Y=v=>y0+h-(cl(v)-lo)/(hi-lo)*h;
+    let s=`<text x="${L}" y="${y0-6}" font-weight="600">${title}</text>`;
+    for(let v=lo;v<=hi+1e-9;v+=step){
+      s+=`<line x1="${L}" x2="${W-R}" y1="${Y(v)}" y2="${Y(v)}" stroke="currentColor" opacity=".15"/><text x="${L-5}" y="${Y(v)+4}" text-anchor="end">${v}</text>`}
+    if(lo<0)s+=`<line x1="${L}" x2="${W-R}" y1="${Y(0)}" y2="${Y(0)}" stroke="currentColor" opacity=".55" stroke-dasharray="4 3"/>`;
     E[key].forEach((a,i)=>{const cx=L+pw*(i+.5),v=a.filter(x=>x!=null);if(!v.length)return;
       const mn=Math.min(...v),mx=Math.max(...v),q1=q(v,.25),md_=q(v,.5),q3=q(v,.75),bw=Math.min(18,pw*.6);
       s+=`<line x1="${cx}" x2="${cx}" y1="${Y(mn)}" y2="${Y(mx)}" stroke="var(--acc)"/><rect x="${cx-bw/2}" y="${Y(q3)}" width="${bw}" height="${Math.max(1,Y(q1)-Y(q3))}" fill="var(--acc)" fill-opacity=".35" stroke="var(--acc)"/><line x1="${cx-bw/2}" x2="${cx+bw/2}" y1="${Y(md_)}" y2="${Y(md_)}" stroke="var(--acc)" stroke-width="2"/>`;
-      if(M&&M[key][i]!=null)s+=`<circle cx="${cx}" cy="${Y(M[key][i])}" r="3.5" fill="var(--red)"/>`});
+      const mv=M&&M[key][i];
+      if(mv!=null){
+        const cy=Y(mv);
+        s+=`<circle cx="${cx}" cy="${cy}" r="3.5" fill="var(--red)"/>`;
+        // 赤丸の上にMaster値。上端に近い場合は下側に表示
+        const ty=(cy-y0<12)?cy+13:cy-7;
+        s+=`<text class="mv" x="${cx}" y="${ty}" text-anchor="middle">${mv.toFixed(dec)}</text>`}
+    });
     return s};
   let s=`<svg viewBox="0 0 ${W} ${H}"><text x="${L}" y="16" font-size="14" font-weight="700" style="font-size:14px">${c} — ${esc(m.label)}</text>`;
-  s+=panel(40,125,"tmin","予想最低気温 (℃)",false)+panel(205,95,"swe","予想雪水量 (mm/日)",true);
+  s+=panel(40,125,"tmin","予想最低気温 (℃)",-10,15,5,1)+panel(205,95,"swe","予想雪水量 (mm/日)",0,20,5,1);
   s+=m.dates.map((d,i)=>`<text x="${L+pw*(i+.5)}" y="316" text-anchor="middle">${md(d)}</text>`).join("");
-  s+=`<text x="${L}" y="334" style="font-size:10px">箱=四分位, ひげ=最小〜最大, 太線=中央値${M?", ●=Master":""} / 初期時刻 ${utc(m.init)}</text><text x="${W/2}" y="352" text-anchor="middle">${NOTICE}</text></svg>`;
+  s+=`<text x="${L}" y="334" style="font-size:10px">箱=四分位, ひげ=最小〜最大, 太線=中央値${M?", ●=Master(数値)":""} / 初期時刻 ${utc(m.init)}</text><text x="${W/2}" y="352" text-anchor="middle">${NOTICE}</text></svg>`;
   return s}
 </script></body></html>
