@@ -1,4 +1,3 @@
-
 name: update
 
 on:
@@ -20,58 +19,33 @@ jobs:
 
     env:
       PYTHONUNBUFFERED: "1"
+      TQDM_DISABLE: "1"
       N_NOAA_MEMBERS: "30"
       N_ECMWF_MEMBERS: "25"
       N_WORKERS: "4"
       CACHE_DIR: ".cache/grib"
+      NOAA_MIN_INTERVAL: "0.6"
+      NOAA_DEADLINE_SEC: "2500"
 
     steps:
-      # --------------------------------------------------
-      # Checkout
-      # --------------------------------------------------
       - name: Checkout
         uses: actions/checkout@v4
 
-      # --------------------------------------------------
-      # Python
-      # --------------------------------------------------
       - name: Setup Python
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
           cache: pip
 
-      # --------------------------------------------------
-      # キャッシュキー: 6時間単位
-      # --------------------------------------------------
-      - name: Calculate cache cycle
-        id: cache-cycle
-        shell: bash
-        run: |
-          HOUR=$(date -u +%H)
-          CYCLE=$((10#$HOUR / 6 * 6))
-
-          DATE=$(date -u +%Y%m%d)
-          CYCLE=$(printf "%02d" "$CYCLE")
-
-          echo "cycle=${DATE}${CYCLE}" >> "$GITHUB_OUTPUT"
-
-          echo "Cache cycle: ${DATE}${CYCLE} UTC"
-
-      # --------------------------------------------------
-      # GRIBキャッシュ復元
-      # --------------------------------------------------
+      # 毎回ユニークなキーで保存し、restore-keysで直近のキャッシュを引き継ぐ
       - name: Restore GRIB cache
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: .cache/grib
-          key: grib-v1-${{ runner.os }}-${{ github.ref_name }}-${{ steps.cache-cycle.outputs.cycle }}
+          key: grib-v2-${{ runner.os }}-${{ github.ref_name }}-${{ github.run_id }}
           restore-keys: |
-            grib-v1-${{ runner.os }}-${{ github.ref_name }}-
+            grib-v2-${{ runner.os }}-${{ github.ref_name }}-
 
-      # --------------------------------------------------
-      # キャッシュ状況
-      # --------------------------------------------------
       - name: Show cache status
         run: |
           if [ -d .cache/grib ]; then
@@ -83,26 +57,25 @@ jobs:
             echo "No GRIB cache found"
           fi
 
-      # --------------------------------------------------
-      # Install
-      # --------------------------------------------------
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
-      # --------------------------------------------------
-      # Main
-      # --------------------------------------------------
       - name: Update forecast data
         run: |
           echo "========== UPDATE START =========="
           python -u scripts/update.py
           echo "========== UPDATE FINISHED =========="
 
-      # --------------------------------------------------
-      # JSON確認
-      # --------------------------------------------------
+      # 失敗・タイムアウトしても、新規DLがあればキャッシュを保存する
+      - name: Save GRIB cache
+        if: always() && hashFiles('.cache/dirty') != ''
+        uses: actions/cache/save@v4
+        with:
+          path: .cache/grib
+          key: grib-v2-${{ runner.os }}-${{ github.ref_name }}-${{ github.run_id }}
+
       - name: Check output
         run: |
           echo "Output file:"
@@ -125,9 +98,6 @@ jobs:
               )
           PY
 
-      # --------------------------------------------------
-      # Commit
-      # --------------------------------------------------
       - name: Commit
         run: |
           git config user.name "github-actions"
@@ -139,5 +109,6 @@ jobs:
             echo "No changes to commit"
           else
             git commit -m "update $(date -u +%FT%TZ)"
+            git pull --rebase || true
             git push
           fi
