@@ -781,6 +781,25 @@ def noaa_get(url):
     - idxから対象データを抽出できない
     """
 
+    def response_info(r):
+
+        history = [
+            {
+                "status": h.status_code,
+                "location": h.headers.get("Location"),
+                "url": h.url,
+            }
+            for h in r.history
+        ]
+
+        return (
+            f"status={r.status_code}, "
+            f"url={r.url}, "
+            f"content_type={r.headers.get('Content-Type')}, "
+            f"size={len(r.content)}, "
+            f"redirects={history}"
+        )
+
     def full_download():
 
         log(
@@ -790,10 +809,27 @@ def noaa_get(url):
 
         r = S.get(
             url,
-            timeout=240
+            timeout=(30, 240),
+            allow_redirects=True
         )
 
-        r.raise_for_status()
+        log(f"[NOAA] Full response: {response_info(r)}")
+
+        # raise_for_status()は3xxを例外にしないため、200を明示確認
+        if r.status_code != 200:
+
+            raise RuntimeError(
+                f"Full download HTTP {r.status_code}: "
+                f"{response_info(r)}"
+            )
+
+        if not r.content.startswith(b"GRIB"):
+
+            raise RuntimeError(
+                "Full download is not GRIB: "
+                f"{response_info(r)}, "
+                f"header={r.content[:120]!r}"
+            )
 
         validate_grib(r.content)
 
@@ -803,11 +839,30 @@ def noaa_get(url):
 
         r = S.get(
             url + ".idx",
-            timeout=60
+            timeout=(20, 60),
+            allow_redirects=True
         )
 
         if r.status_code != 200:
 
+            log(
+                f"[NOAA] IDX unavailable: "
+                f"{response_info(r)}"
+            )
+            return full_download()
+
+        idx_head = r.content[:256].lstrip().lower()
+
+        if (
+            idx_head.startswith(b"<!doctype html")
+            or idx_head.startswith(b"<html")
+            or b"<html" in idx_head
+        ):
+
+            log(
+                f"[NOAA] IDX returned HTML: "
+                f"{response_info(r)}"
+            )
             return full_download()
 
         lines = [
@@ -858,16 +913,19 @@ def noaa_get(url):
                 g = S.get(
                     url,
                     headers={
-                        "Range": range_value
+                        "Range": range_value,
+                        "Accept-Encoding": "identity",
                     },
-                    timeout=180
+                    timeout=(30, 180),
+                    allow_redirects=True
                 )
 
-                # Rangeには206が必須
+                # Rangeには206が必須。リダイレクト先情報も残す。
                 if g.status_code != 206:
 
                     raise RuntimeError(
-                        f"Range HTTP {g.status_code}"
+                        f"Range HTTP {g.status_code}: "
+                        f"{response_info(g)}"
                     )
 
                 # Content-Rangeを検証
@@ -1005,7 +1063,8 @@ def noaa_latest():
                 codes.append(
                     S.head(
                         u,
-                        timeout=30
+                        timeout=(15, 30),
+                        allow_redirects=True
                     ).status_code
                 )
 
@@ -1206,6 +1265,7 @@ def run_ecmwf(init):
         key = json.dumps(
             {
                 "init": init.strftime(FMT),
+                "source": os.getenv("ECMWF_SOURCE", "ecmwf"),
                 "kw": kw,
                 "steps": STEPS,
                 "param": ["2t", "sf"]
@@ -1389,7 +1449,7 @@ def run_ecmwf(init):
 # JSON
 # ============================================================
 
-def pack(label, init, ens, master):
+def pack(model_id, label, init, ens, master):
 
     if not ens:
 
@@ -1503,16 +1563,75 @@ def pack(label, init, ens, master):
             for i, c in enumerate(NAMES)
         }
 
+    dates_json = [
+        d.isoformat()
+        for d in dates
+    ]
+
+    def fingerprint(payload):
+
+        return hashlib.sha256(
+            json.dumps(
+                payload,
+                ensure_ascii=False,
+                sort_keys=True,
+                separators=(",", ":"),
+                allow_nan=False
+            ).encode("utf-8")
+        ).hexdigest()[:16]
+
+    ens_hash = fingerprint({
+        "dates": dates_json,
+        "ens": ensd,
+    })
+
+    master_hash = (
+        fingerprint({
+            "dates": dates_json,
+            "master": ms,
+        })
+        if ms is not None
+        else None
+    )
+
+    data_hash = fingerprint({
+        "dates": dates_json,
+        "ens_hash": ens_hash,
+        "master_hash": master_hash,
+    })
+
+    model_names = {
+        "aigefs": {
+            "ensemble": "AIGEFS",
+            "deterministic": "AIGFS",
+        },
+        "aifs": {
+            "ensemble": "AIFS-ENS",
+            "deterministic": "AIFS-single",
+        },
+    }
+
+    names = model_names.get(model_id, {})
+
     return {
+
+        "model_id": model_id,
 
         "label": label,
 
+        "ensemble_label": names.get("ensemble", label),
+
+        "master_label": names.get("deterministic", "Deterministic"),
+
+        "data_hash": data_hash,
+
+        "ens_hash": ens_hash,
+
+        "master_hash": master_hash,
+
         "init": init.strftime(FMT),
 
-        "dates": [
-            d.isoformat()
-            for d in dates
-        ],
+        "dates": dates_json,
 
         "members": len(ens),
 
@@ -1555,6 +1674,10 @@ def main():
     )
 
     log(
+        f"NOAA download workers: {N_WORKERS}"
+    )
+
+    log(
         f"Cities: {len(CITIES)}"
     )
 
@@ -1594,7 +1717,7 @@ def main():
 
         (
             "aigefs",
-            "AIGFS(ENS)",
+            "AIGEFS (ENS)",
             noaa_latest,
             run_noaa,
             N_NOAA_MEMBERS
@@ -1602,7 +1725,7 @@ def main():
 
         (
             "aifs",
-            "AIFS(ENS)",
+            "AIFS-ENS",
             ecmwf_latest,
             run_ecmwf,
             N_ECMWF_MEMBERS
@@ -1666,6 +1789,8 @@ def main():
             if (
                 init_str == old_init
                 and old_members == expected_members
+                and old_model.get("model_id") == key
+                and bool(old_model.get("data_hash"))
             ):
 
                 log(
@@ -1696,10 +1821,47 @@ def main():
             # ------------------------------------------------
 
             new_model = pack(
+                key,
                 label,
                 init,
                 ens,
                 master
+            )
+
+            # モデル間のデータ取り違えを検出するための診断
+            for other_key, other_model in state["models"].items():
+
+                if other_key == key:
+                    continue
+
+                if (
+                    new_model.get("ens_hash")
+                    and other_model.get("ens_hash")
+                    == new_model.get("ens_hash")
+                ):
+
+                    log(
+                        f"[WARNING] {key} and {other_key} "
+                        "have identical ensemble payloads "
+                        f"(ens_hash={new_model['ens_hash']}). "
+                        "Check data source and frontend model selection."
+                    )
+
+                if (
+                    new_model.get("master_hash")
+                    and other_model.get("master_hash")
+                    == new_model.get("master_hash")
+                ):
+
+                    log(
+                        f"[WARNING] {key} and {other_key} "
+                        "have identical deterministic payloads "
+                        f"(master_hash={new_model['master_hash']}). "
+                        "Check data source and frontend model selection."
+                    )
+
+            log(
+                f"[{key}] data_hash={new_model['data_hash']}"
             )
 
             state["models"][key] = new_model
