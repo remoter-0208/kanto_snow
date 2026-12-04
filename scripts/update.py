@@ -1,7 +1,6 @@
-
 #!/usr/bin/env python3
 """AI関東降雪チェッカー
-NOAA(AIGFS/AIGEFS)・ECMWF(AIFS-single/AIFS-ENS)
+NOAA(AIGFS/AIGEFS: NOMADS)・ECMWF(AIFS-single/AIFS-ENS)
 GRIBキャッシュ + 進捗表示 + 軽量化版
 """
 
@@ -38,8 +37,9 @@ CACHE_DIR = os.getenv(
 N_NOAA_MEMBERS = int(os.getenv("N_NOAA_MEMBERS", "10"))
 N_ECMWF_MEMBERS = int(os.getenv("N_ECMWF_MEMBERS", "10"))
 
+# NOMADSのAIGEFSメンバーは mem001 - mem030
 NOAA_MEMBERS = np.linspace(
-    0, 30, N_NOAA_MEMBERS, dtype=int
+    1, 30, N_NOAA_MEMBERS, dtype=int
 ).tolist()
 
 ECMWF_MEMBERS = np.linspace(
@@ -58,9 +58,10 @@ UTC = dt.timezone.utc
 
 FMT = "%Y-%m-%dT%H:%M:%SZ"
 
-S3 = "https://noaa-nws-graphcastgfs-pds.s3.amazonaws.com"
+NOMADS = "https://nomads.ncep.noaa.gov/pub/data/nccf/com"
 
-N_WORKERS = int(os.getenv("N_WORKERS", "12"))
+# NOMADSは接続数制限が厳しいので少なめ
+N_WORKERS = int(os.getenv("N_WORKERS", "4"))
 
 CACHE_TTL_HOURS = 48
 
@@ -117,7 +118,7 @@ S = requests.Session()
 retry = Retry(
     total=4,
     backoff_factor=1.5,
-    status_forcelist=[500, 502, 503, 504],
+    status_forcelist=[429, 500, 502, 503, 504],
     allowed_methods=["GET", "HEAD"]
 )
 
@@ -448,7 +449,7 @@ def ecmwf_daily(init, msgs):
 
 
 # ============================================================
-# NOAA
+# NOAA (NOMADS)
 # ============================================================
 
 def noaa_url(init, f, mem=None):
@@ -458,13 +459,16 @@ def noaa_url(init, f, mem=None):
 
     if mem is None:
 
+        # AIGFS(決定論版)
         return (
-            f"{S3}/aigfs.{ymd}/{hh}/model/atmos/grib2/"
+            f"{NOMADS}/aigfs/prod/aigfs.{ymd}/{hh}/"
+            f"model/atmos/grib2/"
             f"aigfs.t{hh}z.sfc.f{f:03d}.grib2"
         )
 
+    # AIGEFS(アンサンブル)
     return (
-        f"{S3}/EAGLE_ensemble/aigefs.{ymd}/{hh}/"
+        f"{NOMADS}/aigefs/prod/aigefs.{ymd}/{hh}/"
         f"mem{mem:03d}/model/atmos/grib2/"
         f"aigefs.t{hh}z.sfc.f{f:03d}.grib2"
     )
@@ -532,6 +536,10 @@ def noaa_get(url):
 
 
 def noaa_latest():
+    """
+    使用する全メンバーの最終ステップ(f264)が
+    揃っている最新サイクルを返す。
+    """
 
     now = dt.datetime.now(UTC).replace(
         minute=0,
@@ -543,23 +551,34 @@ def noaa_latest():
         hour=now.hour // 6 * 6
     )
 
-    for k in range(6):
+    for k in range(8):
 
         init = base - dt.timedelta(hours=6 * k)
 
-        try:
+        urls = [
+            noaa_url(init, MAX_STEP, m)
+            for m in NOAA_MEMBERS
+        ]
 
-            # f264ではなくf000で最新サイクルを判定
-            r = S.head(
-                noaa_url(init, 0, 30),
-                timeout=30
-            )
+        codes = []
 
-            if r.status_code == 200:
-                return init
+        for u in urls:
 
-        except requests.RequestException:
-            continue
+            try:
+                codes.append(
+                    S.head(u, timeout=30).status_code
+                )
+
+            except requests.RequestException:
+                codes.append(-1)
+
+        log(
+            f"[NOAA] check {init:%Y-%m-%d %H UTC}: "
+            f"{codes}"
+        )
+
+        if all(c == 200 for c in codes):
+            return init
 
     return None
 
@@ -1036,4 +1055,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-
