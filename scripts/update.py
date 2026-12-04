@@ -34,8 +34,8 @@ CACHE_DIR = os.getenv(
     os.path.join(BASE_DIR, "..", ".cache", "grib")
 )
 
-N_NOAA_MEMBERS = int(os.getenv("N_NOAA_MEMBERS", "10"))
-N_ECMWF_MEMBERS = int(os.getenv("N_ECMWF_MEMBERS", "10"))
+N_NOAA_MEMBERS = int(os.getenv("N_NOAA_MEMBERS", "30"))
+N_ECMWF_MEMBERS = int(os.getenv("N_ECMWF_MEMBERS", "25"))
 
 # NOMADSのAIGEFSメンバーは mem001 - mem030
 NOAA_MEMBERS = np.linspace(
