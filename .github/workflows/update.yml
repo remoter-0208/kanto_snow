@@ -22,7 +22,7 @@ jobs:
       PYTHONUNBUFFERED: "1"
       N_NOAA_MEMBERS: "10"
       N_ECMWF_MEMBERS: "10"
-      N_WORKERS: "12"
+      N_WORKERS: "4"
       CACHE_DIR: ".cache/grib"
 
     steps:
