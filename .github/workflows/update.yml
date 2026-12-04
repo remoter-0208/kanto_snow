@@ -2,7 +2,7 @@ name: update
 
 on:
   schedule:
-    - cron: "7 * * * *"
+    - cron: "7 */2 * * *"
   workflow_dispatch:
 
 permissions:
@@ -15,7 +15,7 @@ concurrency:
 jobs:
   run:
     runs-on: ubuntu-latest
-    timeout-minutes: 50
+    timeout-minutes: 60
 
     env:
       PYTHONUNBUFFERED: "1"
@@ -28,24 +28,53 @@ jobs:
       NOAA_DEADLINE_SEC: "2500"
 
     steps:
+      # --------------------------------------------------
+      # Checkout
+      # --------------------------------------------------
       - name: Checkout
         uses: actions/checkout@v4
 
+      # --------------------------------------------------
+      # Python
+      # --------------------------------------------------
       - name: Setup Python
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
           cache: pip
 
-      # 毎回ユニークなキーで保存し、restore-keysで直近のキャッシュを引き継ぐ
+      # --------------------------------------------------
+      # キャッシュキー: 6時間単位
+      # --------------------------------------------------
+      - name: Calculate cache cycle
+        id: cache-cycle
+        shell: bash
+        run: |
+          HOUR=$(date -u +%H)
+          CYCLE=$((10#$HOUR / 6 * 6))
+
+          DATE=$(date -u +%Y%m%d)
+          CYCLE=$(printf "%02d" "$CYCLE")
+
+          echo "cycle=${DATE}${CYCLE}" >> "$GITHUB_OUTPUT"
+
+          echo "Cache cycle: ${DATE}${CYCLE} UTC"
+
+      # --------------------------------------------------
+      # GRIBキャッシュ復元
+      # 同じサイクルの途中まで取得したものを引き継ぐ
+      # --------------------------------------------------
       - name: Restore GRIB cache
         uses: actions/cache/restore@v4
         with:
           path: .cache/grib
-          key: grib-v2-${{ runner.os }}-${{ github.ref_name }}-${{ github.run_id }}
+          key: grib-v2-${{ steps.cache-cycle.outputs.cycle }}-${{ github.run_id }}
           restore-keys: |
-            grib-v2-${{ runner.os }}-${{ github.ref_name }}-
+            grib-v2-${{ steps.cache-cycle.outputs.cycle }}-
 
+      # --------------------------------------------------
+      # キャッシュ状況
+      # --------------------------------------------------
       - name: Show cache status
         run: |
           if [ -d .cache/grib ]; then
@@ -57,25 +86,39 @@ jobs:
             echo "No GRIB cache found"
           fi
 
+      # --------------------------------------------------
+      # Install
+      # --------------------------------------------------
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
+      # --------------------------------------------------
+      # Main
+      # 時間切れでも後続のキャッシュ保存が走るよう、
+      # ステップ側にも上限を付ける
+      # --------------------------------------------------
       - name: Update forecast data
+        timeout-minutes: 50
         run: |
           echo "========== UPDATE START =========="
           python -u scripts/update.py
           echo "========== UPDATE FINISHED =========="
 
-      # 失敗・タイムアウトしても、新規DLがあればキャッシュを保存する
+      # --------------------------------------------------
+      # GRIBキャッシュ保存(失敗・時間切れでも保存)
+      # --------------------------------------------------
       - name: Save GRIB cache
-        if: always() && hashFiles('.cache/dirty') != ''
+        if: always()
         uses: actions/cache/save@v4
         with:
           path: .cache/grib
-          key: grib-v2-${{ runner.os }}-${{ github.ref_name }}-${{ github.run_id }}
+          key: grib-v2-${{ steps.cache-cycle.outputs.cycle }}-${{ github.run_id }}
 
+      # --------------------------------------------------
+      # JSON確認
+      # --------------------------------------------------
       - name: Check output
         run: |
           echo "Output file:"
@@ -98,17 +141,40 @@ jobs:
               )
           PY
 
+      # --------------------------------------------------
+      # Commit
+      # latest.jsonは自動生成物なので、リモートの最新に
+      # 今回の生成結果を載せ直してpushする(競合しない)
+      # --------------------------------------------------
       - name: Commit
         run: |
-          git config user.name "github-actions"
-          git config user.email "actions@github.com"
+          set -e
 
-          git add docs/data/latest.json
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
-          if git diff --cached --quiet; then
-            echo "No changes to commit"
-          else
+          cp docs/data/latest.json /tmp/latest.json
+
+          for i in 1 2 3; do
+            git fetch origin "$GITHUB_REF_NAME"
+            git reset --hard "origin/$GITHUB_REF_NAME"
+
+            cp /tmp/latest.json docs/data/latest.json
+            git add docs/data/latest.json
+
+            if git diff --cached --quiet; then
+              echo "No changes to commit"
+              exit 0
+            fi
+
             git commit -m "update $(date -u +%FT%TZ)"
-            git pull --rebase || true
-            git push
-          fi
+
+            if git push origin "HEAD:$GITHUB_REF_NAME"; then
+              exit 0
+            fi
+
+            echo "push failed (attempt $i)"
+            sleep 5
+          done
+
+          exit 1
