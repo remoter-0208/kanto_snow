@@ -2,7 +2,7 @@ name: update
 
 on:
   schedule:
-    - cron: "7 */2 * * *"
+    - cron: "7 * * * *"
   workflow_dispatch:
 
 permissions:
@@ -25,7 +25,7 @@ jobs:
       N_WORKERS: "4"
       CACHE_DIR: ".cache/grib"
       NOAA_MIN_INTERVAL: "0.6"
-      NOAA_DEADLINE_SEC: "2500"
+      NOAA_DEADLINE_SEC: "2600"
 
     steps:
       # --------------------------------------------------
@@ -44,33 +44,17 @@ jobs:
           cache: pip
 
       # --------------------------------------------------
-      # キャッシュキー: 6時間単位
-      # --------------------------------------------------
-      - name: Calculate cache cycle
-        id: cache-cycle
-        shell: bash
-        run: |
-          HOUR=$(date -u +%H)
-          CYCLE=$((10#$HOUR / 6 * 6))
-
-          DATE=$(date -u +%Y%m%d)
-          CYCLE=$(printf "%02d" "$CYCLE")
-
-          echo "cycle=${DATE}${CYCLE}" >> "$GITHUB_OUTPUT"
-
-          echo "Cache cycle: ${DATE}${CYCLE} UTC"
-
-      # --------------------------------------------------
       # GRIBキャッシュ復元
-      # 同じサイクルの途中まで取得したものを引き継ぐ
+      # キャッシュの中身はURLのハッシュで管理されているので、
+      # キーに時刻やサイクルは入れず、直近のキャッシュを引き継ぐ
       # --------------------------------------------------
       - name: Restore GRIB cache
         uses: actions/cache/restore@v4
         with:
           path: .cache/grib
-          key: grib-v2-${{ steps.cache-cycle.outputs.cycle }}-${{ github.run_id }}
+          key: grib-v3-${{ github.run_id }}
           restore-keys: |
-            grib-v2-${{ steps.cache-cycle.outputs.cycle }}-
+            grib-v3-
 
       # --------------------------------------------------
       # キャッシュ状況
@@ -114,7 +98,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: .cache/grib
-          key: grib-v2-${{ steps.cache-cycle.outputs.cycle }}-${{ github.run_id }}
+          key: grib-v3-${{ github.run_id }}
 
       # --------------------------------------------------
       # JSON確認
