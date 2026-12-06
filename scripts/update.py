@@ -26,7 +26,7 @@ from urllib3.util.retry import Retry
 # 設定
 # ============================================================
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
@@ -434,12 +434,30 @@ _grid = {}
 
 def _weights(gid):
 
+    def _g(name):
+        try:
+            return eccodes.codes_get(gid, name)
+        except Exception:
+            return None
+
+    # 同じ1440x721でも経度の始点・走査方向がモデルで異なるため、
+    # 格子の幾何情報をすべてキーに含める
     key = (
-        eccodes.codes_get(gid, "Ni"),
-        eccodes.codes_get(gid, "Nj")
+        _g("gridType"),
+        _g("Ni"),
+        _g("Nj"),
+        _g("latitudeOfFirstGridPointInDegrees"),
+        _g("longitudeOfFirstGridPointInDegrees"),
+        _g("latitudeOfLastGridPointInDegrees"),
+        _g("longitudeOfLastGridPointInDegrees"),
+        _g("iScansNegatively"),
+        _g("jScansPositively"),
+        _g("jPointsAreConsecutive"),
     )
 
     if key not in _grid:
+
+        log(f"[GRID] {key}")
 
         ws = []
 
