@@ -24,7 +24,7 @@ jobs:
       N_ECMWF_MEMBERS: "25"
       N_WORKERS: "4"
       CACHE_DIR: ".cache/grib"
-      NOAA_MAX_STEP: "252"
+      NOAA_MAX_STEP: "264"
       NOAA_MIN_INTERVAL: "0.6"
       NOAA_DEADLINE_SEC: "2500"
 
