@@ -8,6 +8,7 @@ import datetime as dt
 import hashlib
 import json
 import os
+import re
 import tempfile
 import time
 import threading
@@ -83,13 +84,19 @@ RD_OVER_G = 29.3         # Rd/g [m/K] (範囲外の気圧外挿用)
 # 等圧面ファイル名(aigefs.tHHz.<名前>.fFFF.grib2)
 NOAA_PRES_NAME = os.getenv("NOAA_PRES_NAME", "pres")
 
-# 等圧面idxで、近接レコードを1回のRangeにまとめる最大の隙間[byte]
+# 複数Range非対応サーバー用フォールバックで、近接レコードを
+# 1回のRangeにまとめる最大の隙間[byte](等圧面のみ)
 NOAA_MERGE_GAP = int(os.getenv("NOAA_MERGE_GAP", str(4 * 1024 * 1024)))
 
 NDAYS = 10
 DAY_STEP = int(os.getenv("DAY_STEP", "1"))
 MAX_STEP = 264
 STEPS = list(range(0, MAX_STEP + 1, 6))
+
+# NOAA(AIGEFS/AIGFS)だけ予報時間を短くして取得量を減らす。
+# 240h: 初期時刻06UTCなら翌日から9日分のJST暦日が揃う。
+NOAA_MAX_STEP = int(os.getenv("NOAA_MAX_STEP", "264"))
+NOAA_STEPS = list(range(0, NOAA_MAX_STEP + 1, 6))
 
 JST = dt.timezone(dt.timedelta(hours=9))
 UTC = dt.timezone.utc
@@ -103,7 +110,7 @@ N_WORKERS = int(os.getenv("N_WORKERS", "4"))
 NOAA_MIN_INTERVAL = float(os.getenv("NOAA_MIN_INTERVAL", "0.6"))
 
 # この秒数を超えたらNOAA取得を打ち切る(キャッシュ保存のため)
-NOAA_DEADLINE_SEC = float(os.getenv("NOAA_DEADLINE_SEC", "2500"))
+NOAA_DEADLINE_SEC = float(os.getenv("NOAA_DEADLINE_SEC", "2600"))
 
 CACHE_TTL_HOURS = 48
 
@@ -882,26 +889,95 @@ def noaa_urls(init, mem=None):
 
     return [
         (noaa_url(init, f, mem, kind), kind)
-        for f in STEPS
+        for f in NOAA_STEPS
         for kind in ("sfc", "pres")
     ]
 
 
+_multi_range = {"ok": None}   # None=未判定 / True=対応 / False=非対応
+
+
+def parse_multipart(resp, ranges):
+    """
+    multipart/byteranges の応答を解析し、要求したranges順のbytesのリストを返す。
+    形式や範囲が想定と違えば ValueError。
+    """
+
+    ctype = resp.headers.get("Content-Type", "")
+
+    m = re.search(r'boundary="?([^";]+)"?', ctype)
+
+    if not m:
+        raise ValueError(f"no multipart boundary: {ctype}")
+
+    delim = b"--" + m.group(1).encode()
+
+    parts = []
+
+    for part in resp.content.split(delim)[1:]:
+
+        if part.startswith(b"--"):
+            break
+
+        if part.startswith(b"\r\n"):
+            part = part[2:]
+
+        head, sep, body = part.partition(b"\r\n\r\n")
+
+        if not sep:
+            raise ValueError("bad multipart part")
+
+        if body.endswith(b"\r\n"):
+            body = body[:-2]
+
+        mm = re.search(
+            rb"Content-Range:\s*bytes\s+(\d+)-(\d+)/",
+            head,
+            re.I
+        )
+
+        if not mm:
+            raise ValueError("part without Content-Range")
+
+        start = int(mm.group(1))
+        end = int(mm.group(2))
+
+        if len(body) != end - start + 1:
+            raise ValueError("part size mismatch")
+
+        parts.append((start, end, body))
+
+    if len(parts) != len(ranges):
+        raise ValueError(
+            f"part count {len(parts)} != requested {len(ranges)}"
+        )
+
+    out = []
+
+    for (ps, pe, body), (rs, re_) in zip(parts, ranges):
+
+        if ps != rs or (re_ is not None and pe != re_):
+            raise ValueError("part range mismatch")
+
+        out.append(body)
+
+    return out
+
+
 def noaa_get(url, kind="sfc"):
     """
-    .idxから必要レコードだけRange取得。
+    .idxから必要レコードだけ取得する。
 
     sfc : TMP(2 m above ground) と APCP(surface)
     pres: TMP / SPFH / HGT の 1000mb, 925mb, 850mb
-          (近接レコードは隙間NOAA_MERGE_GAP以内なら1回にまとめる。
-           余分に含まれた等圧面はdecodeで無視される)
 
+    1ファイル = idx 1回 + 複数Range 1回 が基本。
+    複数Rangeが使えない場合は、近接レコードをまとめた単一Rangeで
+    取得する(余分な等圧面はdecodeで無視される)。
     失敗時はフル取得せず例外にする(制限中のフル取得は逆効果のため)。
     """
 
     levels = {f"{lv} mb" for lv in PRES_LEVELS}
-
-    gap = 0 if kind == "sfc" else NOAA_MERGE_GAP
 
     def wanted(line):
 
@@ -916,21 +992,7 @@ def noaa_get(url, kind="sfc"):
 
         return line[3] in ("TMP", "SPFH", "HGT") and line[4] in levels
 
-    def download():
-
-        if time.monotonic() - START_TIME > NOAA_DEADLINE_SEC:
-            raise RuntimeError("NOAA soft deadline reached")
-
-        r = nomads_request("GET", url + ".idx", timeout=(20, 60))
-
-        if r.status_code != 200:
-            raise RuntimeError(f"idx HTTP {r.status_code}: {url}")
-
-        lines = [
-            line.split(":")
-            for line in r.text.splitlines()
-            if line.strip()
-        ]
+    def build_ranges(lines, gap):
 
         ranges = []
 
@@ -956,18 +1018,38 @@ def noaa_get(url, kind="sfc"):
             else:
                 ranges.append([start, end])
 
-        if not ranges:
+        return ranges
 
-            sample = sorted({
-                f"{l[3]}:{l[4]}"
-                for l in lines
-                if len(l) >= 5
-            })[:40]
+    def fetch_multi(ranges):
 
-            raise RuntimeError(
-                f"必要レコードがidxにありません ({kind}): {url} "
-                f"idx例={sample}"
-            )
+        spec = ",".join(
+            f"{a}-{'' if b is None else b}" for a, b in ranges
+        )
+
+        g = nomads_request(
+            "GET",
+            url,
+            headers={
+                "Range": f"bytes={spec}",
+                "Accept-Encoding": "identity",
+            },
+            timeout=(30, 240),
+            stream=True
+        )
+
+        try:
+
+            # 206以外(Range無視の200など)は本体を読まずに破棄する
+            if g.status_code != 206:
+                raise RuntimeError(f"multi-range HTTP {g.status_code}")
+
+            return b"".join(parse_multipart(g, ranges))
+
+        finally:
+
+            g.close()
+
+    def fetch_single(ranges):
 
         chunks = []
 
@@ -990,9 +1072,7 @@ def noaa_get(url, kind="sfc"):
             )
 
             if g.status_code != 206:
-                raise RuntimeError(
-                    f"Range HTTP {g.status_code}: {url}"
-                )
+                raise RuntimeError(f"Range HTTP {g.status_code}: {url}")
 
             if not g.content.startswith(b"GRIB"):
                 raise RuntimeError(f"Range response is not GRIB: {url}")
@@ -1005,7 +1085,76 @@ def noaa_get(url, kind="sfc"):
 
             chunks.append(g.content)
 
-        data = b"".join(chunks)
+        return b"".join(chunks)
+
+    def download():
+
+        if time.monotonic() - START_TIME > NOAA_DEADLINE_SEC:
+            raise RuntimeError("NOAA soft deadline reached")
+
+        r = nomads_request("GET", url + ".idx", timeout=(20, 60))
+
+        if r.status_code != 200:
+            raise RuntimeError(f"idx HTTP {r.status_code}: {url}")
+
+        lines = [
+            line.split(":")
+            for line in r.text.splitlines()
+            if line.strip()
+        ]
+
+        exact = build_ranges(lines, 0)
+
+        if not exact:
+
+            sample = sorted({
+                f"{l[3]}:{l[4]}"
+                for l in lines
+                if len(l) >= 5
+            })[:40]
+
+            raise RuntimeError(
+                f"必要レコードがidxにありません ({kind}): {url} "
+                f"idx例={sample}"
+            )
+
+        data = None
+
+        if len(exact) > 1 and _multi_range["ok"] is not False:
+
+            try:
+
+                data = fetch_multi(exact)
+
+                validate_grib(data)
+
+                if _multi_range["ok"] is None:
+                    log("[NOAA] multi-range supported")
+
+                _multi_range["ok"] = True
+
+            except Exception as e:
+
+                data = None
+
+                if _multi_range["ok"] is None:
+
+                    _multi_range["ok"] = False
+
+                    log(
+                        f"[NOAA] multi-range unsupported ({e!r}); "
+                        "using single ranges"
+                    )
+
+                else:
+
+                    log(f"[NOAA] multi-range failed once: {e!r}")
+
+        if data is None:
+
+            gap = 0 if kind == "sfc" else NOAA_MERGE_GAP
+
+            data = fetch_single(build_ranges(lines, gap))
 
         validate_grib(data)
 
@@ -1042,7 +1191,7 @@ def noaa_latest():
                 codes.append(
                     nomads_request(
                         "HEAD",
-                        noaa_url(init, MAX_STEP, m),
+                        noaa_url(init, NOAA_MAX_STEP, m),
                         timeout=(15, 30)
                     ).status_code
                 )
