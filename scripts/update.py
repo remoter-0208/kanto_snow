@@ -26,7 +26,7 @@ from urllib3.util.retry import Retry
 # 設定
 # ============================================================
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 5
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
@@ -60,7 +60,32 @@ ECMWF_MEMBERS = (
     else []
 )
 
-SNOW_T_C = 2.0
+# ---- 雨雪判別 (気温×相対湿度) ----
+# 量的予報技術資料 第19巻(平成25年度)の「地上相対湿度と地上気温の関係」図を
+# 読み取った3本の赤線(右下がり、傾き約 -11 %/℃):
+#   雨確率0.05: RH = 97.0  - 11*T
+#   雨確率0.50: RH = 108.3 - 11*T
+#   雨確率0.95: RH = 116.4 - 11*T
+# 指標 s = RH + 11*T として、s と雨確率を折れ線で対応させる。
+# 雪水量 = 期間内降水量 × (1 - 雨確率)
+RH_T_SLOPE = 11.0
+RAIN_S_PTS = [95.7, 97.0, 108.3, 116.4, 117.3]   # 両端は 0 / 1 までの外挿
+RAIN_P_PTS = [0.00, 0.05, 0.50, 0.95, 1.00]
+# 図の範囲外(高温側)では雨とみなす気温[℃]
+RAIN_T_MAX = float(os.getenv("RAIN_T_MAX", "6.0"))
+
+# 雨雪判別に使う等圧面(hPa)。地上の湿度が無いため、等圧面の比湿・気温から
+# 相対湿度を計算する。既定は1000hPa、富士河口湖町のみ925hPa。
+PRES_LEVELS = (1000, 925)
+DEFAULT_LEVEL = 1000
+CITY_LEVEL_OVERRIDE = {"富士河口湖町": 925}
+
+# 等圧面ファイル名(aigefs.tHHz.<名前>.fFFF.grib2)
+NOAA_PRES_NAME = os.getenv("NOAA_PRES_NAME", "pres")
+
+# 等圧面idxで、近接レコードを1回のRangeにまとめる最大の隙間[byte]
+NOAA_MERGE_GAP = int(os.getenv("NOAA_MERGE_GAP", str(4 * 1024 * 1024)))
+
 NDAYS = 10
 DAY_STEP = int(os.getenv("DAY_STEP", "1"))
 MAX_STEP = 264
@@ -102,6 +127,12 @@ CITIES = {
 }
 
 NAMES = list(CITIES)
+
+CITY_LEVEL = {
+    c: CITY_LEVEL_OVERRIDE.get(c, DEFAULT_LEVEL) for c in NAMES
+}
+
+IS_925 = np.array([CITY_LEVEL[c] == 925 for c in NAMES])
 
 
 # ============================================================
@@ -457,8 +488,6 @@ def _weights(gid):
 
     if key not in _grid:
 
-        log(f"[GRID] {key}")
-
         ws = []
 
         for lat, lon in CITIES.values():
@@ -502,21 +531,49 @@ def decode(data):
 
             sn = eccodes.codes_get(gid, "shortName")
 
-            if sn == "unknown" or sn.isdigit():
+            try:
+                level_type = eccodes.codes_get(gid, "typeOfLevel")
+            except Exception:
+                level_type = ""
 
-                category = eccodes.codes_get(gid, "parameterCategory")
-                number = eccodes.codes_get(gid, "parameterNumber")
+            if level_type == "isobaricInhPa":
 
-                sn = {
-                    (0, 0): "2t",
-                    (1, 8): "tp"
-                }.get((category, number), sn)
+                # 等圧面: 気温 t / 比湿 q (対象の等圧面のみ)
+                try:
+                    pcat = eccodes.codes_get(gid, "parameterCategory")
+                    pnum = eccodes.codes_get(gid, "parameterNumber")
+                except Exception:
+                    pcat = pnum = None
 
-            var = {
-                "2t": "t",
-                "tp": "p",
-                "sf": "sf"
-            }.get(sn)
+                kind = {(0, 0): "t", (1, 0): "q"}.get((pcat, pnum))
+
+                if kind is None:
+                    kind = {"t": "t", "q": "q"}.get(sn)
+
+                level = eccodes.codes_get(gid, "level")
+
+                if kind is None or level not in PRES_LEVELS:
+                    continue
+
+                var = f"{kind}{level}"
+
+            else:
+
+                if sn == "unknown" or sn.isdigit():
+
+                    category = eccodes.codes_get(gid, "parameterCategory")
+                    number = eccodes.codes_get(gid, "parameterNumber")
+
+                    sn = {
+                        (0, 0): "2t",
+                        (1, 8): "tp",
+                    }.get((category, number), sn)
+
+                var = {
+                    "2t": "t",
+                    "tp": "p",
+                    "sf": "sf",
+                }.get(sn)
 
             if not var:
                 continue
@@ -589,9 +646,46 @@ def by_day(init, T, SW):
     }
 
 
+def rain_prob(t_c, rh):
+    """気温[℃]・相対湿度[%]から雨確率(0〜1)を返す。"""
+
+    rh = np.clip(rh, 0.0, 100.0)
+
+    s = rh + RH_T_SLOPE * t_c
+
+    p = np.interp(s, RAIN_S_PTS, RAIN_P_PTS)
+
+    return np.where(t_c >= RAIN_T_MAX, 1.0, p)
+
+
+def spfh_to_rh(q, t_k, p_pa):
+    """比湿[kg/kg]・気温[K]・気圧[Pa]から相対湿度[%] (水面に対する飽和)。"""
+
+    q = np.maximum(q, 0.0)
+
+    e = q * p_pa / (0.622 + 0.378 * q)
+
+    tc = t_k - 273.15
+
+    es = 611.2 * np.exp(17.62 * tc / (243.12 + tc))
+
+    return np.clip(100.0 * e / es, 0.0, 100.0)
+
+
 def noaa_daily(init, bufs):
+    """
+    地上気温(日最低気温用)は sfc の2m気温。
+    雨雪判別は、都市ごとの等圧面(1000hPa / 富士河口湖町は925hPa)の
+    気温と比湿から相対湿度を求め、6時間窓の始点・終点の平均で
+    雨確率を計算する。
+        雪水量 = 6時間降水量 × (1 - 雨確率)
+    """
 
     T, P = {}, {}
+
+    names = [f"{k}{lv}" for k in ("t", "q") for lv in PRES_LEVELS]
+
+    PL = {n: {} for n in names}
 
     for b in bufs:
 
@@ -603,18 +697,42 @@ def noaa_daily(init, bufs):
             elif var == "p" and e - a == 6:
                 P[e] = (a, arr)
 
-    SW = {
+            elif var in PL:
+                PL[var][e] = arr
 
-        e: np.where(
-            0.5 * (T[a] + T[e]) - 273.15 <= SNOW_T_C,
-            p,
-            0.0
+    common = set.intersection(*[set(PL[n]) for n in names])
+
+    TLV, HLV = {}, {}
+
+    for e in common:
+
+        t = np.where(IS_925, PL["t925"][e], PL["t1000"][e])
+
+        q = np.where(IS_925, PL["q925"][e], PL["q1000"][e])
+
+        p_pa = np.where(IS_925, 92500.0, 100000.0)
+
+        TLV[e] = t
+
+        HLV[e] = spfh_to_rh(q, t, p_pa)
+
+    SW = {}
+
+    for e, (a, p) in P.items():
+
+        if a in TLV and e in TLV:
+
+            t_mean = 0.5 * (TLV[a] + TLV[e]) - 273.15
+
+            rh_mean = 0.5 * (HLV[a] + HLV[e])
+
+            SW[e] = p * (1.0 - rain_prob(t_mean, rh_mean))
+
+    if not SW:
+        raise RuntimeError(
+            "NOAA: 雪水量を計算できません "
+            f"(等圧面データ steps={len(common)}, APCP窓={len(P)})"
         )
-
-        for e, (a, p) in P.items()
-
-        if a in T and e in T
-    }
 
     return by_day(init, T, SW)
 
@@ -646,30 +764,64 @@ def ecmwf_daily(init, msgs):
 # NOAA (NOMADS)
 # ============================================================
 
-def noaa_url(init, f, mem=None):
+def noaa_url(init, f, mem=None, kind="sfc"):
 
     ymd = init.strftime("%Y%m%d")
     hh = init.strftime("%H")
+
+    name = "sfc" if kind == "sfc" else NOAA_PRES_NAME
 
     if mem is None:
 
         return (
             f"{NOMADS}/aigfs/prod/aigfs.{ymd}/{hh}/"
-            f"model/atmos/grib2/aigfs.t{hh}z.sfc.f{f:03d}.grib2"
+            f"model/atmos/grib2/aigfs.t{hh}z.{name}.f{f:03d}.grib2"
         )
 
     return (
         f"{NOMADS}/aigefs/prod/aigefs.{ymd}/{hh}/mem{mem:03d}/"
-        f"model/atmos/grib2/aigefs.t{hh}z.sfc.f{f:03d}.grib2"
+        f"model/atmos/grib2/aigefs.t{hh}z.{name}.f{f:03d}.grib2"
     )
 
 
-def noaa_get(url):
+def noaa_urls(init, mem=None):
+    """各ステップについて sfc と 等圧面 の (url, kind) を返す。"""
+
+    return [
+        (noaa_url(init, f, mem, kind), kind)
+        for f in STEPS
+        for kind in ("sfc", "pres")
+    ]
+
+
+def noaa_get(url, kind="sfc"):
     """
-    .idxからTMP(2m)/APCP(surface)のみRange取得。
-    隣接するレコードは1回のRangeにまとめる。
+    .idxから必要レコードだけRange取得。
+
+    sfc : TMP(2 m above ground) と APCP(surface)
+    pres: TMP / SPFH の 1000mb, 925mb
+          (近接レコードは隙間NOAA_MERGE_GAP以内なら1回にまとめる。
+           余分に含まれた等圧面はdecodeで無視される)
+
     失敗時はフル取得せず例外にする(制限中のフル取得は逆効果のため)。
     """
+
+    levels = {f"{lv} mb" for lv in PRES_LEVELS}
+
+    gap = 0 if kind == "sfc" else NOAA_MERGE_GAP
+
+    def wanted(line):
+
+        if len(line) < 5:
+            return False
+
+        if kind == "sfc":
+            return (
+                (line[3] == "TMP" and line[4] == "2 m above ground")
+                or (line[3] == "APCP" and line[4] == "surface")
+            )
+
+        return line[3] in ("TMP", "SPFH") and line[4] in levels
 
     def download():
 
@@ -691,15 +843,7 @@ def noaa_get(url):
 
         for i, line in enumerate(lines):
 
-            if len(line) < 5:
-                continue
-
-            selected = (
-                (line[3] == "TMP" and line[4] == "2 m above ground")
-                or (line[3] == "APCP" and line[4] == "surface")
-            )
-
-            if not selected:
+            if not wanted(line):
                 continue
 
             start = int(line[1])
@@ -713,14 +857,24 @@ def noaa_get(url):
             if (
                 ranges
                 and ranges[-1][1] is not None
-                and ranges[-1][1] + 1 == start
+                and start - ranges[-1][1] - 1 <= gap
             ):
                 ranges[-1][1] = end
             else:
                 ranges.append([start, end])
 
         if not ranges:
-            raise RuntimeError(f"No TMP/APCP in idx: {url}")
+
+            sample = sorted({
+                f"{l[3]}:{l[4]}"
+                for l in lines
+                if len(l) >= 5
+            })[:40]
+
+            raise RuntimeError(
+                f"必要レコードがidxにありません ({kind}): {url} "
+                f"idx例={sample}"
+            )
 
         chunks = []
 
@@ -764,7 +918,10 @@ def noaa_get(url):
 
         return data
 
-    return cached_get("NOAA:" + url, download)
+    # sfcは従来(TMP/APCPのみ)と同じ内容なので旧キャッシュキーを再利用
+    prefix = "NOAA:" if kind == "sfc" else "NOAA-pres:"
+
+    return cached_get(prefix + url, download)
 
 
 def noaa_latest():
@@ -809,15 +966,15 @@ def noaa_latest():
     return None
 
 
-def fetch_noaa_many(urls, label):
+def fetch_noaa_many(items, label):
 
-    results = [None] * len(urls)
+    results = [None] * len(items)
 
     with ThreadPoolExecutor(max_workers=N_WORKERS) as ex:
 
         futures = {
-            ex.submit(noaa_get, url): i
-            for i, url in enumerate(urls)
+            ex.submit(noaa_get, url, kind): i
+            for i, (url, kind) in enumerate(items)
         }
 
         done = 0
@@ -836,11 +993,11 @@ def fetch_noaa_many(urls, label):
                 done += 1
                 total_bytes += len(data)
 
-                if done % 15 == 0 or done == len(urls):
+                if done % 30 == 0 or done == len(items):
 
                     log(
-                        f"[{label}] {done}/{len(urls)} "
-                        f"({done / len(urls) * 100:.1f}%) "
+                        f"[{label}] {done}/{len(items)} "
+                        f"({done / len(items) * 100:.1f}%) "
                         f"{total_bytes / 1024**2:.1f} MB"
                     )
 
@@ -866,9 +1023,7 @@ def run_noaa(init):
 
         log(f"[NOAA] Member {j}/{len(NOAA_MEMBERS)} mem{m:03d}")
 
-        urls = [noaa_url(init, f, m) for f in STEPS]
-
-        bufs = fetch_noaa_many(urls, f"NOAA mem{m:03d}")
+        bufs = fetch_noaa_many(noaa_urls(init, m), f"NOAA mem{m:03d}")
 
         ens.append(noaa_daily(init, bufs))
 
@@ -888,9 +1043,7 @@ def run_noaa(init):
 
         log("[NOAA] AIGFS master start")
 
-        urls = [noaa_url(init, f) for f in STEPS]
-
-        bufs = fetch_noaa_many(urls, "NOAA master")
+        bufs = fetch_noaa_many(noaa_urls(init), "NOAA master")
 
         master = noaa_daily(init, bufs)
 
