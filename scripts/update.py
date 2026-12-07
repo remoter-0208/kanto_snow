@@ -26,7 +26,7 @@ from urllib3.util.retry import Retry
 # 設定
 # ============================================================
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
@@ -74,11 +74,11 @@ RAIN_P_PTS = [0.00, 0.05, 0.50, 0.95, 1.00]
 # 図の範囲外(高温側)では雨とみなす気温[℃]
 RAIN_T_MAX = float(os.getenv("RAIN_T_MAX", "6.0"))
 
-# 雨雪判別に使う等圧面(hPa)。地上の湿度が無いため、等圧面の比湿・気温から
-# 相対湿度を計算する。既定は1000hPa、富士河口湖町のみ925hPa。
-PRES_LEVELS = (1000, 925)
-DEFAULT_LEVEL = 1000
-CITY_LEVEL_OVERRIDE = {"富士河口湖町": 925}
+# 地上の湿度が無いため、等圧面(1000/925/850hPa)の気温・比湿・
+# ジオポテンシャル高度を使い、各地点の標高へ内挿して相対湿度を計算する。
+PRES_LEVELS = (1000, 925, 850)
+LAPSE_RATE = 0.0065      # 範囲外の気温外挿 [K/m]
+RD_OVER_G = 29.3         # Rd/g [m/K] (範囲外の気圧外挿用)
 
 # 等圧面ファイル名(aigefs.tHHz.<名前>.fFFF.grib2)
 NOAA_PRES_NAME = os.getenv("NOAA_PRES_NAME", "pres")
@@ -128,11 +128,22 @@ CITIES = {
 
 NAMES = list(CITIES)
 
-CITY_LEVEL = {
-    c: CITY_LEVEL_OVERRIDE.get(c, DEFAULT_LEVEL) for c in NAMES
+# 各地点の標高[m]
+CITY_ELEV = {
+    "前橋": 110,
+    "宇都宮": 119,
+    "水戸": 29,
+    "さいたま": 8,
+    "東京": 25,
+    "横浜": 39,
+    "千葉": 3,
+    "所沢": 119,
+    "富士河口湖町": 860,
 }
 
-IS_925 = np.array([CITY_LEVEL[c] == 925 for c in NAMES])
+ELEV = np.array([CITY_ELEV[c] for c in NAMES], dtype=float)
+
+LN_P = np.log(np.array(PRES_LEVELS, dtype=float) * 100.0)
 
 
 # ============================================================
@@ -147,6 +158,8 @@ STATS = {
     "invalid": 0,
     "download_bytes": 0,
     "cached_bytes": 0,
+    "interp_total": 0,
+    "interp_extrap": 0,
 }
 
 STATS_LOCK = threading.Lock()
@@ -173,6 +186,10 @@ def show_stats():
     log(f"Invalid   : {invalid}")
     log(f"Downloaded: {downloaded / 1024**2:.1f} MB")
     log(f"Cache read: {cached / 1024**2:.1f} MB")
+    it = STATS["interp_total"]
+    ie = STATS["interp_extrap"]
+    if it:
+        log(f"Level extrapolation: {ie}/{it} ({100 * ie / it:.1f}%)")
     log("===================================")
 
 
@@ -536,19 +553,32 @@ def decode(data):
             except Exception:
                 level_type = ""
 
+            gp = False
+
             if level_type == "isobaricInhPa":
 
-                # 等圧面: 気温 t / 比湿 q (対象の等圧面のみ)
+                # 等圧面: 気温 t / 比湿 q / ジオポテンシャル高度 h
                 try:
                     pcat = eccodes.codes_get(gid, "parameterCategory")
                     pnum = eccodes.codes_get(gid, "parameterNumber")
                 except Exception:
                     pcat = pnum = None
 
-                kind = {(0, 0): "t", (1, 0): "q"}.get((pcat, pnum))
+                kind = {
+                    (0, 0): "t",
+                    (1, 0): "q",
+                    (3, 5): "h",
+                }.get((pcat, pnum))
+
+                if kind is None and (pcat, pnum) == (3, 4):
+                    kind, gp = "h", True        # geopotential [m2/s2]
 
                 if kind is None:
-                    kind = {"t": "t", "q": "q"}.get(sn)
+
+                    kind = {"t": "t", "q": "q", "gh": "h"}.get(sn)
+
+                    if kind is None and sn == "z":
+                        kind, gp = "h", True
 
                 level = eccodes.codes_get(gid, "level")
 
@@ -594,6 +624,9 @@ def decode(data):
 
             if var in ("p", "sf") and units == "m":
                 arr *= 1000
+
+            if gp:
+                arr = arr / 9.80665
 
             out.append((
                 mem,
@@ -672,18 +705,55 @@ def spfh_to_rh(q, t_k, p_pa):
     return np.clip(100.0 * e / es, 0.0, 100.0)
 
 
+def station_state(zs, hs, ts, qs):
+    """
+    等圧面(PRES_LEVELS順)のジオポテンシャル高度hs[m]・気温ts[K]・比湿qs
+    から、標高zs[m]における気温・比湿・気圧[Pa]を求める。
+
+    - 範囲内: 高度で線形内挿(気圧は対数気圧で内挿)
+    - 範囲外: 気温は気温減率、気圧は静水圧で外挿、比湿は端の値
+    戻り値: (T[K], q, p[Pa], 外挿したか)
+    """
+
+    order = np.argsort(hs)
+
+    h = hs[order]
+    t = ts[order]
+    q = qs[order]
+    lnp = LN_P[order]
+
+    if zs < h[0] or zs > h[-1]:
+
+        k = 0 if zs < h[0] else -1
+
+        dz = zs - h[k]
+
+        tt = t[k] - LAPSE_RATE * dz
+
+        pp = np.exp(lnp[k] - dz / (RD_OVER_G * t[k]))
+
+        return tt, q[k], pp, True
+
+    return (
+        np.interp(zs, h, t),
+        np.interp(zs, h, q),
+        float(np.exp(np.interp(zs, h, lnp))),
+        False
+    )
+
+
 def noaa_daily(init, bufs):
     """
-    地上気温(日最低気温用)は sfc の2m気温。
-    雨雪判別は、都市ごとの等圧面(1000hPa / 富士河口湖町は925hPa)の
-    気温と比湿から相対湿度を求め、6時間窓の始点・終点の平均で
-    雨確率を計算する。
+    日最低気温は sfc の2m気温。
+    雨雪判別は、1000/925/850hPaの気温・比湿・ジオポテンシャル高度を
+    各地点の標高へ内挿し、その高さの気温・相対湿度から
+    6時間窓(始点・終点の平均)で雨確率を計算する。
         雪水量 = 6時間降水量 × (1 - 雨確率)
     """
 
     T, P = {}, {}
 
-    names = [f"{k}{lv}" for k in ("t", "q") for lv in PRES_LEVELS]
+    names = [f"{k}{lv}" for k in ("t", "q", "h") for lv in PRES_LEVELS]
 
     PL = {n: {} for n in names}
 
@@ -700,21 +770,44 @@ def noaa_daily(init, bufs):
             elif var in PL:
                 PL[var][e] = arr
 
-    common = set.intersection(*[set(PL[n]) for n in names])
+    common = sorted(set.intersection(*[set(PL[n]) for n in names]))
+
+    n_city = len(NAMES)
 
     TLV, HLV = {}, {}
 
+    n_total = 0
+    n_extrap = 0
+
     for e in common:
 
-        t = np.where(IS_925, PL["t925"][e], PL["t1000"][e])
+        Hh = np.stack([PL[f"h{lv}"][e] for lv in PRES_LEVELS])
+        Tt = np.stack([PL[f"t{lv}"][e] for lv in PRES_LEVELS])
+        Qq = np.stack([PL[f"q{lv}"][e] for lv in PRES_LEVELS])
 
-        q = np.where(IS_925, PL["q925"][e], PL["q1000"][e])
+        t_out = np.empty(n_city)
+        q_out = np.empty(n_city)
+        p_out = np.empty(n_city)
 
-        p_pa = np.where(IS_925, 92500.0, 100000.0)
+        for i in range(n_city):
 
-        TLV[e] = t
+            tt, qq, pp, ex = station_state(
+                ELEV[i], Hh[:, i], Tt[:, i], Qq[:, i]
+            )
 
-        HLV[e] = spfh_to_rh(q, t, p_pa)
+            t_out[i] = tt
+            q_out[i] = qq
+            p_out[i] = pp
+
+            n_total += 1
+            n_extrap += int(ex)
+
+        TLV[e] = t_out
+        HLV[e] = spfh_to_rh(q_out, t_out, p_out)
+
+    with STATS_LOCK:
+        STATS["interp_total"] += n_total
+        STATS["interp_extrap"] += n_extrap
 
     SW = {}
 
@@ -799,7 +892,7 @@ def noaa_get(url, kind="sfc"):
     .idxから必要レコードだけRange取得。
 
     sfc : TMP(2 m above ground) と APCP(surface)
-    pres: TMP / SPFH の 1000mb, 925mb
+    pres: TMP / SPFH / HGT の 1000mb, 925mb, 850mb
           (近接レコードは隙間NOAA_MERGE_GAP以内なら1回にまとめる。
            余分に含まれた等圧面はdecodeで無視される)
 
@@ -821,7 +914,7 @@ def noaa_get(url, kind="sfc"):
                 or (line[3] == "APCP" and line[4] == "surface")
             )
 
-        return line[3] in ("TMP", "SPFH") and line[4] in levels
+        return line[3] in ("TMP", "SPFH", "HGT") and line[4] in levels
 
     def download():
 
@@ -919,7 +1012,7 @@ def noaa_get(url, kind="sfc"):
         return data
 
     # sfcは従来(TMP/APCPのみ)と同じ内容なので旧キャッシュキーを再利用
-    prefix = "NOAA:" if kind == "sfc" else "NOAA-pres:"
+    prefix = "NOAA:" if kind == "sfc" else "NOAA-pres2:"
 
     return cached_get(prefix + url, download)
 
