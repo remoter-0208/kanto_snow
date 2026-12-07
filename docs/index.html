@@ -43,7 +43,7 @@ function show(k){cur=k;document.querySelectorAll("#tabs button").forEach(b=>b.cl
     return `<td style="background:rgba(29,111,184,${(p*.75).toFixed(2)});${p>.5?'color:#fff':''}">${Math.round(p*100)}%<small${p>.5?' style="color:#fff"':''}>${mv==null?"–":mv.toFixed(1)+" mm"}</small></td>`}).join("")+"</tr>").join("");
   let h=`<div class="fig"><b>降雪確率(上段) と Master演算の雪水量(下段)</b>
   <table>${head}${rows}</table>
-  <p class="note">日=JST暦日。降雪確率=日雪水量≥${P}mmのメンバー割合(${m.members}メンバー)。Master=${isNoaa?"AIGFS(決定論)":"AIFS-single"}。${isNoaa?"NOAAは雪水量を出力しないため、1000hPa(富士河口湖町のみ925hPa)の気温・比湿から相対湿度を求め、6時間平均から雨確率(気象庁 量的予報技術資料第19巻の雨雪判別図に基づく)を算出し、雪水量=6時間降水量×(1−雨確率)としています。":"雪水量はAIFS出力のsf(降雪水当量)です。"}</p>
+  <p class="note">日=JST暦日。降雪確率=日雪水量≥${P}mmのメンバー割合(${m.members}メンバー)。Master=${isNoaa?"AIGFS(決定論)":"AIFS-single"}。${isNoaa?"NOAAは雪水量を出力しないため、1000/925/850hPaの気温・比湿・ジオポテンシャル高度を各地点の標高へ内挿して相対湿度を求め、6時間平均から雨確率(気象庁 量的予報技術資料第19巻の雨雪判別図に基づく)を算出し、雪水量=6時間降水量×(1−雨確率)としています。":"雪水量はAIFS出力のsf(降雪水当量)です。"}</p>
   <p class="note" style="text-align:center">${NOTICE}</p></div><div class="grid">`;
   h+=DATA.cities.map(c=>`<div class="fig">${box(m,c)}</div>`).join("")+"</div>";
   $("#view").innerHTML=h}
