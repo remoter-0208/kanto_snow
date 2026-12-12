@@ -42,7 +42,7 @@ CACHE_DIR = os.getenv(
 DIRTY_FLAG = os.path.join(os.path.dirname(os.path.abspath(CACHE_DIR)), "dirty")
 
 N_NOAA_MEMBERS = int(os.getenv("N_NOAA_MEMBERS", "30"))
-N_ECMWF_MEMBERS = int(os.getenv("N_ECMWF_MEMBERS", "25"))
+N_ECMWF_MEMBERS = int(os.getenv("N_ECMWF_MEMBERS", "50"))
 
 if not 1 <= N_NOAA_MEMBERS <= 30:
     raise ValueError("N_NOAA_MEMBERS must be 1-30")
