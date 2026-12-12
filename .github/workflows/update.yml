@@ -15,18 +15,18 @@ concurrency:
 jobs:
   run:
     runs-on: ubuntu-latest
-    timeout-minutes: 55
+    timeout-minutes: 65
 
     env:
       PYTHONUNBUFFERED: "1"
       TQDM_DISABLE: "1"
       N_NOAA_MEMBERS: "30"
-      N_ECMWF_MEMBERS: "25"
+      N_ECMWF_MEMBERS: "50"
       N_WORKERS: "4"
       CACHE_DIR: ".cache/grib"
       NOAA_MAX_STEP: "264"
       NOAA_MIN_INTERVAL: "0.6"
-      NOAA_DEADLINE_SEC: "2500"
+      NOAA_DEADLINE_SEC: "3300"
 
     steps:
       - name: Checkout
